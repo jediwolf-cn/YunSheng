@@ -1,0 +1,2053 @@
+"""
+云笙 YunSheng · 网易云专辑下载与管理
+------------------------------
+纯本地运行的 Web 工具：
+  * 粘贴专辑链接 → 自动下载（封面 / 歌词 / 标签一并整理）
+  * 内置专辑列表页与播放器，直接播放本地文件
+  * 一键打开文件夹 / 打包 ZIP，方便拷走
+
+启动： python app.py
+依赖： requests；可选 mutagen（写标签）、qrcode（显示登录二维码）
+"""
+from __future__ import annotations
+
+import io
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse, quote
+
+from netease import (
+    ApiError,
+    HAVE_QRCODE,
+    NetEase,
+    parse_album_id,
+    parse_artist_id,
+    parse_playlist_id,
+    qr_data_url,
+)
+
+try:
+    from tagger import HAVE_MUTAGEN, tag_audio
+except Exception:  # pragma: no cover
+    HAVE_MUTAGEN = False
+
+    def tag_audio(*a, **kw):
+        return False
+
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_LIB = os.path.join(ROOT, "library")
+DATA = os.path.join(ROOT, "data")
+STATIC = os.path.join(ROOT, "static")
+CACHE = os.path.join(DATA, "cache")
+for d in (DEFAULT_LIB, DATA, STATIC, CACHE):
+    os.makedirs(d, exist_ok=True)
+
+COOKIE_FILE = os.path.join(DATA, "cookies.json")
+SETTINGS_FILE = os.path.join(DATA, "settings.json")
+PLAYLISTS_FILE = os.path.join(DATA, "playlists.json")
+
+CLIENT = NetEase(COOKIE_FILE)
+API_LOCK = threading.RLock()
+JOBS: dict[str, "Job"] = {}
+JOBS_LOCK = threading.Lock()
+
+QUALITY = {
+    "128": 128000,
+    "192": 192000,
+    "320": 320000,
+    "lossless": 999000,
+}
+
+# 音质检测的兜底样本。关键：必须同时包含「免费曲目」和「VIP 专享曲目」，
+# 因为免费曲目对任何账号都能给 320K，只有 VIP 曲目才反映会员权益。
+# fee 含义：0/8 = 免费或免费试听，1 = VIP 专享，4 = 付费专辑。
+PROBE_SAMPLES = [
+    {"id": "1330348068", "name": "起风了", "fee": 8, "storedBr": 0},
+    {"id": "1440296728", "name": "爱的回归线", "fee": 0, "storedBr": 0},
+    {"id": "1901371647", "name": "孤勇者", "fee": 1, "storedBr": 0},
+    {"id": "65766", "name": "富士山下", "fee": 1, "storedBr": 0},
+]
+PROBE_LEVELS = ["standard", "higher", "exhigh", "lossless"]
+
+AUDIO_EXT = {".mp3", ".flac", ".m4a", ".ape", ".wav", ".ogg", ".aac", ".wma"}
+
+
+# ------------------------------------------------------------------ 工具函数
+_BAD = re.compile(r'[\\/:*?"<>|\r\n\t\x00-\x1f]')
+
+
+def safe_name(text: str, fallback: str = "未命名", limit: int = 90) -> str:
+    s = _BAD.sub(" ", str(text or "")).strip()
+    s = re.sub(r"\s+", " ", s)
+    s = s.strip(". ")
+    if len(s) > limit:
+        s = s[:limit].rstrip()
+    return s or fallback
+
+
+def as_int(v, default: int = 1) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} GB"
+
+
+PICK_DIR_SCRIPT = r"""
+import sys
+import tkinter as tk
+from tkinter import filedialog
+
+root = tk.Tk()
+root.withdraw()
+root.attributes("-topmost", True)
+start = sys.argv[1] if len(sys.argv) > 1 else None
+try:
+    path = filedialog.askdirectory(title="选择音乐库目录", initialdir=start)
+finally:
+    root.destroy()
+sys.stdout.write(path or "")
+"""
+
+
+def pick_directory(start: str = "") -> str | None:
+    """弹系统「选择文件夹」对话框。返回路径；取消返回空串；失败返回 None。"""
+    args = [sys.executable, "-c", PICK_DIR_SCRIPT, start or ""]
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW，别闪黑框
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300,
+                           encoding="utf-8", errors="replace", **kw)
+    except Exception:
+        return None
+    out = (r.stdout or "").strip()
+    return out.splitlines()[-1].strip() if out else ""
+
+
+def load_settings() -> dict:
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"quality": "320"}
+
+
+def save_settings(s: dict):
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=2)
+
+
+def lib_dir() -> str:
+    """当前音乐库根目录。每次现读设置，改完路径立即生效。"""
+    p = (load_settings().get("libraryDir") or "").strip()
+    if not p:
+        return DEFAULT_LIB
+    try:
+        return os.path.normpath(os.path.abspath(os.path.expanduser(p)))
+    except Exception:
+        return DEFAULT_LIB
+
+
+def ensure_lib() -> str:
+    d = lib_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def get_login() -> dict:
+    with API_LOCK:
+        try:
+            st = CLIENT.login_status()
+        except Exception:
+            st = {"logged": False}
+    if not st.get("logged"):
+        # 可能是网络失败，沿用已保存的用户信息
+        if CLIENT.user:
+            return {"logged": True, "user": CLIENT.user, "cached": True}
+    return st
+
+
+def artist_of(song: dict, album: dict | None = None) -> str:
+    ars = song.get("ar") or song.get("artists") or []
+    if ars:
+        return " / ".join(a.get("name", "") for a in ars if a.get("name"))
+    if album:
+        return (album.get("artist") or {}).get("name", "")
+    return "未知艺术家"
+
+
+def cover_big(url: str, size: int = 1024) -> str:
+    if not url:
+        return ""
+    base = url.split("?param=")[0]
+    return f"{base}?param={size}y{size}"
+
+
+# ------------------------------------------------------------------ 专辑/曲目构建
+def library_index(aid) -> dict:
+    """返回 {曲目id: 库内记录}，用于判断已下载。"""
+    for a in scan_library():
+        if str(a.get("id")) == str(aid):
+            return {t["id"]: t for t in a["tracks"]}
+    return {}
+
+
+def album_info_from(album: dict, songs: list) -> dict:
+    artists = [x.get("name") for x in (album.get("artists") or []) if x.get("name")]
+    if not artists:
+        artists = [(album.get("artist") or {}).get("name") or "未知艺术家"]
+    pt = album.get("publishTime")
+    year = time.strftime("%Y", time.localtime(pt / 1000)) if pt else ""
+    return {
+        "id": album.get("id"),
+        "name": album.get("name"),
+        "artist": " / ".join(artists),
+        "artists": artists,
+        "year": year,
+        "company": album.get("company") or "",
+        "description": album.get("description") or "",
+        "cover": album.get("picUrl") or "",
+        "publishTime": pt,
+    }
+
+
+def build_track_list(songs: list, album: dict, exist_map: dict,
+                     only: list | None = None) -> list[dict]:
+    out = []
+    for i, s in enumerate(songs):
+        sid = s.get("id")
+        if only and str(sid) not in only:
+            continue
+        old = exist_map.get(sid) or {}
+        out.append({
+            "id": sid,
+            "no": s.get("no") or i + 1,
+            "disc": as_int(s.get("cd") or s.get("disc") or 1),
+            "title": s.get("name") or "",
+            "artist": artist_of(s, album),
+            "duration": s.get("dt") or s.get("duration") or 0,
+            "fee": s.get("fee"),
+            "exists": bool(old),
+            "file": old.get("file") or "",
+            "size": old.get("size") or 0,
+        })
+    out.sort(key=lambda t: (t["disc"], t["no"]))
+    return out
+
+
+def playlist_groups(songs: list[dict]) -> tuple[list[dict], dict]:
+    """把歌单曲目按专辑分组，返回 (专辑列表, {专辑id: {曲目id}})。
+
+    歌单里的曲目本来就散落在各张专辑上，下载时按专辑归位，
+    这样文件仍然落在 album/<专辑> 目录里，和其它下载方式保持一致。
+    """
+    groups: dict = {}
+    order: list = []
+    picks: dict = {}
+    for s in songs:
+        al = s.get("al") or {}
+        aid = al.get("id")
+        if not aid:
+            continue  # 没有专辑归属（电台/私人漫游之类），跳过
+        key = str(aid)
+        if key not in groups:
+            groups[key] = {
+                "id": aid,
+                "name": al.get("name") or "",
+                "picUrl": al.get("picUrl") or "",
+                "publishTime": al.get("publishTime"),
+                "size": 0,
+            }
+            order.append(key)
+            picks[key] = set()
+        groups[key]["size"] += 1
+        picks[key].add(str(s.get("id")))
+    return [groups[k] for k in order], picks
+
+
+# ------------------------------------------------------------------ 下载任务
+class Job(threading.Thread):
+    def __init__(self, album: dict, tracks: list[dict], quality: str, force: bool):
+        super().__init__(daemon=True)
+        self.cancelled = False
+        self.on_progress = None
+        self.id = uuid.uuid4().hex[:10]
+        self.album = album
+        self.tracks = tracks
+        self.quality = quality if quality in QUALITY else "320"
+        self.br = QUALITY[self.quality]
+        self.force = force
+        self.created = time.time()
+        self.dir = ""
+        self.status = "running"
+        self.message = "准备中"
+        self.lock = threading.Lock()
+        self.file_lock = threading.Lock()
+        self.items = []
+        for t in tracks:
+            self.items.append({
+                "sid": t["id"],
+                "title": t.get("title") or "",
+                "state": "wait",
+                "error": "",
+                "size": 0,
+                "file": "",
+            })
+        self.total = len(self.items)
+        self.done = 0
+        self.ok = 0
+        self.fail = 0
+
+    # ---- 快照 ----
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "id": self.id,
+                "albumId": self.album.get("id"),
+                "albumName": self.album.get("name"),
+                "artist": self.album.get("artist"),
+                "cover": cover_big(self.album.get("cover", ""), 200),
+                "status": self.status,
+                "message": self.message,
+                "total": self.total,
+                "done": self.done,
+                "ok": self.ok,
+                "fail": self.fail,
+                "dir": os.path.basename(self.dir) if self.dir else "",
+                "quality": self.quality,
+                "created": self.created,
+                "items": list(self.items),
+            }
+
+    def cancel(self):
+        self.cancelled = True
+
+    def _set(self, sid: str, **kw):
+        with self.lock:
+            for it in self.items:
+                if it["sid"] == sid:
+                    it.update(kw)
+                    break
+
+    def _bump(self, success: bool, count_ok: bool = True):
+        with self.lock:
+            self.done += 1
+            if success:
+                if count_ok:
+                    self.ok += 1
+            else:
+                self.fail += 1
+            self.message = f"已完成 {self.done}/{self.total}"
+        if self.on_progress:
+            try:
+                self.on_progress(self)
+            except Exception:
+                pass
+
+    # ---- 主流程 ----
+    def run(self):
+        try:
+            self._prepare_dir()
+            workers = 3 if self.total >= 3 else 1
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(self._one, self.tracks))
+            self._finish()
+            self.status = "done" if self.fail == 0 else "partial"
+            self.message = (
+                f"完成：{self.ok} 首" + (f"，{self.fail} 首失败" if self.fail else "")
+            )
+        except Exception as e:  # pragma: no cover
+            self.status = "error"
+            self.message = f"出错：{_err_text(e)}"
+
+    def _prepare_dir(self):
+        a = self.album
+        arts = [x for x in (a.get("artists") or []) if x]
+        artist = safe_name(arts[0] if arts else (a.get("artist") or "未知艺术家"))
+        name = safe_name(a.get("name") or str(a.get("id")))
+        d = os.path.join(lib_dir(), artist, name)
+        meta_path = os.path.join(d, "album.json")
+        if os.path.exists(meta_path):
+            try:
+                old = json.load(open(meta_path, encoding="utf-8"))
+                if str(old.get("id")) != str(a.get("id")):
+                    d = os.path.join(lib_dir(), artist, f"{name} ({a.get('id')})")
+            except Exception:
+                pass
+        os.makedirs(d, exist_ok=True)
+        self.dir = d
+
+        # 封面
+        cover_path = os.path.join(d, "cover.jpg")
+        cur = self.album.get("cover", "")
+        if cur and (not os.path.exists(cover_path) or os.path.getsize(cover_path) < 1024):
+            try:
+                r = _http_get(cover_big(cur, 1024), timeout=30)
+                if r and r.status_code == 200 and len(r.content) > 1024:
+                    with open(cover_path, "wb") as f:
+                        f.write(r.content)
+            except Exception:
+                pass
+
+    def _one(self, track: dict):
+        sid = track["id"]
+        title = track.get("title") or str(sid)
+        if self.cancelled:
+            self._set(sid, state="cancel")
+            self._bump(True, count_ok=False)
+            return
+        if not self.force and track.get("exists") and track.get("file"):
+            self._set(sid, state="skip", file=track["file"], size=track.get("size", 0))
+            self._bump(True)
+            return
+        for attempt in range(3):
+            self._set(sid, state="downloading", error="", size=0)
+            try:
+                self._download(track)
+            except Unavailable as e:
+                self._set(sid, state="fail", error=str(e))
+                self._bump(False)
+                return
+            except Exception as e:
+                # 网易云偶发空 body / 502 / 风控，隔一两秒重试往往就好了，
+                # 不必让用户看到一串 JSONDecodeError。
+                if attempt < 2 and _transient(e):
+                    self._set(sid, state="downloading",
+                             error=f"网络波动，正在重试（{attempt + 1}/2）")
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                self._set(sid, state="fail", error=_err_text(e))
+                self._bump(False)
+                return
+            else:
+                self._bump(True)
+                return
+
+    def _download(self, track: dict):
+        sid = track["id"]
+        with API_LOCK:
+            info = CLIENT.song_url(sid, self.quality)
+        url = info.get("url")
+        if info.get("freeTrialInfo"):
+            # 客户端通道对无权益账号会给 30 秒试听片段，不能当整首存下来
+            raise Unavailable("只能试听该曲目（账号没有会员权益）")
+        if not url:
+            raise Unavailable(self._why(info))
+        fmt = (info.get("type") or "").lower()
+        ext = "." + fmt if fmt in ("mp3", "flac", "m4a", "ape", "wav", "ogg", "aac") else ".mp3"
+        no = track.get("no") or 0
+        base = f"{int(no):02d} - {safe_name(track.get('title'))}" if no else safe_name(track.get("title"))
+        path = os.path.join(self.dir, base + ext)
+        tmp = path + ".part"
+
+        got = 0
+        r = _http_get(url, stream=True, timeout=60)
+        if not r or r.status_code not in (200, 206):
+            raise RuntimeError(f"HTTP {(r.status_code if r else '连接失败')}")
+        total = int(r.headers.get("Content-Length") or 0)
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_content(64 * 1024):
+                if not chunk:
+                    continue
+                f.write(chunk)
+                got += len(chunk)
+                if total:
+                    self._set(sid, state="downloading", size=got)
+        r.close()
+        if got < 1024:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise RuntimeError("下载内容过小，可能已失效")
+        os.replace(tmp, path)
+
+        # 歌词
+        lyric_text, trans_text = "", ""
+        with API_LOCK:
+            ly = CLIENT.lyric(sid)
+        lyric_text = ((ly.get("lrc") or {}).get("lyric") or "").strip()
+        trans_text = ((ly.get("tlyric") or {}).get("lyric") or "").strip()
+        lrc_name = ""
+        if lyric_text:
+            full = lyric_text
+            if trans_text:
+                full += "\n\n" + trans_text
+            lrc_path = os.path.join(self.dir, base + ".lrc")
+            try:
+                with open(lrc_path, "w", encoding="utf-8") as f:
+                    f.write(full)
+                lrc_name = os.path.basename(lrc_path)
+            except OSError:
+                pass
+
+        # 标签
+        tag_audio(
+            path,
+            title=track.get("title") or "",
+            artist=track.get("artist") or self.album.get("artist") or "",
+            album=self.album.get("name") or "",
+            album_artist=self.album.get("artist") or "",
+            track_no=track.get("no"),
+            disc_no=track.get("disc"),
+            year=self.album.get("year") or "",
+            cover_path=os.path.join(self.dir, "cover.jpg"),
+            lyric=lyric_text,
+        )
+
+        self._set(sid, state="ok", file=os.path.basename(path),
+                  size=got, br=info.get("br"), error="")
+        with self.lock:
+            for t in self.tracks:
+                if t["id"] == sid:
+                    t["file"] = os.path.basename(path)
+                    t["lrc"] = lrc_name
+                    t["exists"] = True
+                    t["size"] = got
+                    t["br"] = info.get("br")
+                    break
+        self._write_album_json()
+
+    def _why(self, info: dict) -> str:
+        code = info.get("code")
+        fee = info.get("fee")
+        if code == 404 or fee == 4:
+            return "版权下架/无版权"
+        if info.get("freeTrialInfo"):
+            return "只能试听：账号没有该曲目的会员权益"
+        if code in (403, -110):
+            if not (CLIENT.user or {}).get("id"):
+                return "需要登录（未登录只能下 128K 试听）"
+            return "账号无此音质权限，请降低音质或确认会员状态"
+        if info.get("msg"):
+            return str(info["msg"])
+        return "无可用播放地址"
+
+    def _collect_tracks(self) -> list[dict]:
+        """合并本次任务曲目与 album.json 里仍存在的曲目，避免部分下载覆盖记录。"""
+        merged: dict = {}
+        order: list = []
+        mp = os.path.join(self.dir, "album.json")
+        if os.path.exists(mp):
+            try:
+                with open(mp, "r", encoding="utf-8") as f:
+                    old = json.load(f)
+                for t in old.get("tracks") or []:
+                    fn = unquote(t.get("file") or "")
+                    if fn and os.path.exists(os.path.join(self.dir, fn)):
+                        item = dict(t)
+                        item["file"] = fn
+                        merged[t.get("id")] = item
+                        order.append(t.get("id"))
+            except Exception:
+                pass
+        for t in self.tracks:
+            fn = t.get("file") or ""
+            if not fn:
+                continue
+            merged[t["id"]] = {
+                "id": t["id"],
+                "no": t.get("no"),
+                "disc": as_int(t.get("disc") or 1),
+                "title": t.get("title"),
+                "artist": t.get("artist"),
+                "duration": t.get("duration"),
+                "file": fn,
+                "lrc": t.get("lrc") or "",
+                "br": t.get("br"),
+                "size": t.get("size") or 0,
+            }
+            if t["id"] not in order:
+                order.append(t["id"])
+        out = [merged[i] for i in order if i in merged]
+        out.sort(key=lambda x: (as_int(x.get("disc") or 1), x.get("no") or 0))
+        return out
+
+    def _write_album_json(self) -> list[dict]:
+        if not self.dir:
+            return []
+        with self.file_lock:
+            tracks = self._collect_tracks()
+            a = self.album
+            data = {
+                "id": a.get("id"),
+                "name": a.get("name"),
+                "artist": a.get("artist"),
+                "artists": a.get("artists") or [],
+                "year": a.get("year") or "",
+                "company": a.get("company") or "",
+                "publishTime": a.get("publishTime"),
+                "description": a.get("description") or "",
+                "cover": "cover.jpg" if os.path.exists(os.path.join(self.dir, "cover.jpg")) else "",
+                "source": f"https://music.163.com/#/album?id={a.get('id')}",
+                "quality": self.quality,
+                "downloadedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "tracks": tracks,
+            }
+            try:
+                with open(os.path.join(self.dir, "album.json"), "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            except OSError:
+                pass
+            return tracks
+
+    def _finish(self):
+        tracks = self._write_album_json()
+        # m3u8 播放列表（UTF-8 BOM，兼容 Windows 播放器）
+        try:
+            lines = ["#EXTM3U"]
+            for t in tracks:
+                dur = int((t.get("duration") or 0) // 1000)
+                lines.append(f"#EXTINF:{dur},{t.get('artist') or ''} - {t.get('title')}")
+                lines.append(t["file"])
+            if len(lines) > 1:
+                with open(os.path.join(self.dir, "playlist.m3u8"), "w", encoding="utf-8-sig") as f:
+                    f.write("\n".join(lines) + "\n")
+        except OSError:
+            pass
+
+
+class BatchJob(threading.Thread):
+    """按歌手批量下载：专辑串行，单张专辑内部 3 线程并发。"""
+
+    def __init__(self, artist: dict, albums: list[dict], quality: str, force: bool,
+                 picks: dict | None = None, kind: str = "batch"):
+        super().__init__(daemon=True)
+        self.id = uuid.uuid4().hex[:10]
+        self.artist = artist
+        self.albums = albums
+        self.kind = kind          # batch = 歌手整站；playlist = 歌单（按专辑分组，只取勾选曲目）
+        self.picks = picks or {}  # {专辑id: {曲目id, ...}}
+        self.quality = quality if quality in QUALITY else "320"
+        self.force = force
+        self.created = time.time()
+        self.status = "running"
+        self.message = "准备中"
+        self.cancelled = False
+        self.lock = threading.Lock()
+        self.done = 0
+        self.ok = 0
+        self.fail = 0
+        self.items = [{
+            "id": a.get("id"),
+            "name": a.get("name") or "",
+            "cover": cover_big(a.get("picUrl") or "", 120),
+            "year": time.strftime("%Y", time.localtime(a["publishTime"] / 1000)) if a.get("publishTime") else "",
+            "state": "wait",
+            "done": 0,
+            "total": as_int(a.get("size") or 0, 0),
+            "ok": 0,
+            "fail": 0,
+            "error": "",
+        } for a in albums]
+        self._lib = {str(a.get("id")): {t["id"]: t for t in a["tracks"]} for a in scan_library()}
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "id": self.id,
+                "type": "batch",
+                "kind": self.kind,
+                "albumId": None,
+                "albumName": self.artist.get("name") or "歌手",
+                "artist": self.artist.get("name") or "",
+                "cover": self.artist.get("avatar") or "",
+                "status": self.status,
+                "message": self.message,
+                "total": len(self.items),
+                "done": self.done,
+                "ok": self.ok,
+                "fail": self.fail,
+                "quality": self.quality,
+                "created": self.created,
+                "albums": [dict(x) for x in self.items],
+            }
+
+    def cancel(self):
+        self.cancelled = True
+
+    def _item(self, aid):
+        for it in self.items:
+            if str(it["id"]) == str(aid):
+                return it
+        return None
+
+    def _set(self, aid, **kw):
+        with self.lock:
+            it = self._item(aid)
+            if it:
+                it.update(kw)
+
+    def _on_progress(self, job):
+        aid = job.album.get("id")
+        self._set(aid, done=job.done, total=job.total, ok=job.ok, fail=job.fail)
+        if self.cancelled:
+            job.cancelled = True
+
+    def run(self):
+        total = len(self.albums)
+        try:
+            for idx, a in enumerate(self.albums):
+                if self.cancelled:
+                    break
+                self._set(a["id"], state="running")
+                self.message = f"正在下载 {a.get('name')}（{idx + 1}/{total}）"
+                try:
+                    d = None
+                    for _try in range(3):
+                        try:
+                            with API_LOCK:
+                                d = CLIENT.album(a["id"])
+                            break
+                        except Exception as e:
+                            if _try >= 2 or not _transient(e):
+                                raise
+                            self.message = f"接口波动，{1 + _try}s 后重试「{a.get('name')}」"
+                            time.sleep(1.2 * (_try + 1))
+                    alb = d.get("album") or {}
+                    songs = d.get("songs") or []
+                    if not alb or not songs:
+                        raise RuntimeError("专辑无曲目或已下架")
+                    info = album_info_from(alb, songs)
+                    tracks = build_track_list(songs, alb, self._lib.get(str(a["id"])) or {})
+                    pick = self.picks.get(str(a["id"]))
+                    if pick:
+                        tracks = [t for t in tracks if str(t["id"]) in pick]
+                    if not tracks:
+                        raise RuntimeError("没有可下载的曲目")
+                    job = Job(info, tracks, self.quality, self.force)
+                    job.on_progress = self._on_progress
+                    job.run()
+                    errs = [f"{it['title']}：{it['error']}" for it in job.items if it["state"] == "fail"]
+                    self._set(
+                        a["id"],
+                        state="done" if job.fail == 0 else "partial",
+                        done=job.done, total=job.total, ok=job.ok, fail=job.fail,
+                        error=("；".join(errs[:2]) if errs else ""),
+                    )
+                    self._lib[str(a["id"])] = {t["id"]: t for t in job.tracks if t.get("file")}
+                except Exception as e:
+                    self._set(a["id"], state="fail", error=_err_text(e))
+                with self.lock:
+                    self.done += 1
+                    it = self._item(a["id"])
+                    if it:
+                        if it["state"] == "done":
+                            self.ok += 1
+                        elif it["state"] in ("fail", "partial"):
+                            self.fail += 1
+            if self.cancelled and self.done < total:
+                self.status = "canceled"
+                self.message = f"已停止（完成 {self.done}/{total} 张）"
+                with self.lock:
+                    for it in self.items:
+                        if it["state"] in ("wait", "running"):
+                            it["state"] = "cancel"
+            else:
+                self.status = "done" if self.fail == 0 else "partial"
+                self.message = f"完成 {self.done} 张专辑" + (
+                    f"，{self.fail} 张有问题" if self.fail else "")
+        except Exception as e:
+            self.status = "error"
+            self.message = f"出错：{_err_text(e)}"
+
+
+class Unavailable(Exception):
+    pass
+
+
+def _transient(e: BaseException) -> bool:
+    """判断是不是「过一会儿再试就好」的错误。"""
+    if isinstance(e, ApiError):
+        return True
+    if isinstance(e, RuntimeError) and "网络请求失败" in str(e):
+        return True
+    name = type(e).__name__
+    return isinstance(e, OSError) or name in (
+        "ConnectionError", "ReadTimeout", "ConnectTimeout", "Timeout",
+        "ChunkedEncodingError", "JSONDecodeError", "ContentDecodingError",
+    )
+
+
+def _err_text(e: BaseException) -> str:
+    """把异常翻成一句人能看懂的话，不把类名和调用栈甩到界面上。"""
+    if isinstance(e, (ApiError, Unavailable)):
+        return str(e)
+    name = type(e).__name__
+    if name in ("JSONDecodeError", "ContentDecodingError", "ChunkedEncodingError"):
+        return "接口返回内容不完整（网络波动），已自动重试仍失败，请再试一次"
+    if name in ("ConnectionError", "ReadTimeout", "ConnectTimeout", "Timeout"):
+        return "网络连接超时，请检查网络后重试"
+    if name in ("PermissionError", "OSError") and getattr(e, "errno", None) == 13:
+        return "没有写入权限，请到设置里换一个音乐库目录"
+    txt = str(e).strip()
+    return f"{name}: {txt}" if txt else name
+
+
+def _http_get(url, retries: int = 2, **kw):
+    """带重试的 GET；最终失败抛出可读异常。"""
+    import requests
+
+    hdr = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": "https://music.163.com/",
+    }
+    last = None
+    for i in range(retries + 1):
+        try:
+            r = requests.get(url, headers=hdr, **kw)
+            if r.status_code >= 500 and i < retries:
+                r.close()
+                time.sleep(0.6 * (i + 1))
+                continue
+            return r
+        except Exception as e:
+            last = e
+            if i < retries:
+                time.sleep(0.6 * (i + 1))
+    raise RuntimeError(f"网络请求失败（已重试 {retries} 次）：{type(last).__name__}")
+
+
+# ------------------------------------------------------------------ 音乐库
+def scan_library() -> list[dict]:
+    albums = []
+    root = lib_dir()
+    if not os.path.isdir(root):
+        return albums
+    for artist_dir in sorted(os.listdir(root)):
+        ap = os.path.join(root, artist_dir)
+        if not os.path.isdir(ap):
+            continue
+        for alb_dir in sorted(os.listdir(ap)):
+            dp = os.path.join(ap, alb_dir)
+            meta_path = os.path.join(dp, "album.json")
+            if not os.path.isdir(dp) or not os.path.exists(meta_path):
+                continue
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                continue
+            tracks = []
+            total = 0
+            for t in meta.get("tracks") or []:
+                fn = unquote(t.get("file") or "")
+                fp = os.path.join(dp, fn) if fn else ""
+                if not fn or not os.path.exists(fp):
+                    continue
+                size = os.path.getsize(fp)
+                total += size
+                rel = "/".join([quote(artist_dir), quote(alb_dir), quote(fn)])
+                tracks.append({
+                    "id": t.get("id"),
+                    "file": fn,
+                    "title": t.get("title") or fn,
+                    "artist": t.get("artist") or meta.get("artist") or "",
+                    "no": t.get("no") or 0,
+                    "disc": as_int(t.get("disc") or 1),
+                    "duration": t.get("duration") or 0,
+                    "size": size,
+                    "url": "/media/" + rel,
+                    "lrcUrl": ("/api/lyric?p=" + quote(f"/{artist_dir}/{alb_dir}/{t['lrc']}")) if t.get("lrc") else "",
+                })
+            if not tracks:
+                continue
+            cover_rel = "/".join([quote(artist_dir), quote(alb_dir), "cover.jpg"])
+            has_cover = os.path.exists(os.path.join(dp, "cover.jpg"))
+            albums.append({
+                "dir": f"{artist_dir}/{alb_dir}",
+                "id": meta.get("id"),
+                "name": meta.get("name") or alb_dir,
+                "artist": meta.get("artist") or artist_dir,
+                "year": meta.get("year") or "",
+                "company": meta.get("company") or "",
+                "description": meta.get("description") or "",
+                "count": len(tracks),
+                "size": total,
+                "sizeText": human_size(total),
+                "quality": meta.get("quality") or "",
+                "downloadedAt": meta.get("downloadedAt") or "",
+                "cover": ("/media/" + cover_rel) if has_cover else "",
+                "source": meta.get("source") or "",
+                "tracks": tracks,
+            })
+    albums.sort(key=lambda a: a.get("downloadedAt") or "", reverse=True)
+    return albums
+
+
+# ------------------------------------------------------------------ 音质检测
+def probe_samples_from_library(limit: int = 3) -> list[dict]:
+    """
+    从音乐库里挑几首「已经下过、码率已知」的曲目做样本。
+
+    这比内置样本更有说服力：同一首歌你之前拿到 320K，现在再探测还是 320K，
+    结论直接对得上，不会出现「检测说 128K、实际下到 320K」的矛盾。
+    """
+    root = lib_dir()
+    if not os.path.isdir(root):
+        return []
+    cand: list[dict] = []
+    for artist_dir in sorted(os.listdir(root)):
+        ap = os.path.join(root, artist_dir)
+        if not os.path.isdir(ap):
+            continue
+        for alb_dir in sorted(os.listdir(ap)):
+            mp = os.path.join(ap, alb_dir, "album.json")
+            if not os.path.exists(mp):
+                continue
+            try:
+                with open(mp, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                continue
+            for t in meta.get("tracks") or []:
+                sid = str(t.get("id") or "").strip()
+                if not sid:
+                    continue
+                cand.append({
+                    "id": sid,
+                    "name": t.get("title") or "",
+                    "storedBr": as_int(t.get("br") or 0),
+                })
+            if len(cand) >= 40:
+                break
+        if len(cand) >= 40:
+            break
+    # 优先取已知高码率的：它们能证明「这个账号确实拿到过高码率」
+    cand.sort(key=lambda x: -x["storedBr"])
+    out, seen = [], set()
+    for c in cand:
+        if c["id"] in seen:
+            continue
+        seen.add(c["id"])
+        out.append(c)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def probe_one(sid: str) -> dict:
+    """探测单曲。返回四档结果 + 该曲目自身的上限。"""
+    try:
+        levels = CLIENT.probe_quality(sid)
+    except Exception as e:
+        levels = {lv: {"ok": False, "br": 0, "error": _err_text(e)}
+                  for lv in PROBE_LEVELS}
+    best_lv, max_br, has_flac = "", 0, False
+    for lv in PROBE_LEVELS:
+        row = levels.get(lv) or {}
+        if not row.get("ok"):
+            continue
+        br = row.get("br") or 0
+        if br > max_br:
+            max_br = br
+        if row.get("flac"):
+            has_flac = True
+    # 取「能拿到最高码率的最低档位」，避免把 320K 记成无损档
+    for lv in PROBE_LEVELS:
+        row = levels.get(lv) or {}
+        if row.get("ok") and (row.get("br") or 0) >= max_br and (max_br or row.get("flac")):
+            best_lv = lv
+            break
+    if has_flac:
+        best_lv = "lossless"
+    return {"levels": levels, "best": best_lv, "maxBr": max_br, "flac": has_flac}
+
+
+def run_probe(sid: str = "", limit: int = 3) -> dict:
+    """
+    跑一轮音质检测。
+
+    分两组看结果：
+      - 免费曲目：任何账号都该拿到 320K，用来确认「通道和登录是通的」
+      - VIP 曲目：只有会员权益生效才会放开，是判断会员的唯一依据
+    """
+    if sid:
+        samples = [{"id": sid, "name": "", "storedBr": 0, "fee": None}]
+        # 单曲模式补一下歌名和 fee，界面上才能标出是不是 VIP 专享
+        try:
+            d0 = CLIENT._api_get("/api/song/detail", {"ids": f"[{sid}]"})
+            s0 = (d0.get("songs") or [{}])[0] or {}
+            samples[0]["name"] = s0.get("name") or ""
+            samples[0]["fee"] = s0.get("fee")
+        except Exception:
+            pass
+    else:
+        samples = probe_samples_from_library(limit)
+        if samples:
+            # 库里样本都是普通曲目，补一首 VIP 专享的才能真正判断会员权益
+            have = {s["id"] for s in samples}
+            extra = [dict(s) for s in PROBE_SAMPLES
+                     if s.get("fee") == 1 and s["id"] not in have][:1]
+            samples += extra
+        else:
+            samples = [dict(s) for s in PROBE_SAMPLES]
+
+    # 多曲目并发探测：串行 4 首 × 4 档要 8 秒以上，并发压到 2 秒内
+    with ThreadPoolExecutor(max_workers=min(4, len(samples))) as pool:
+        results = list(pool.map(lambda s: probe_one(s["id"]), samples))
+    rows = [{**s, **r} for s, r in zip(samples, results)]
+
+    # 汇总：每个档位「真正达到标称」的样本数 + 该档位最高实测码率
+    target = {"standard": 128000, "higher": 192000, "exhigh": 320000}
+    summary = {}
+    for lv in PROBE_LEVELS:
+        best, hits = 0, 0
+        for r in rows:
+            row = (r["levels"] or {}).get(lv) or {}
+            if not row.get("ok"):
+                continue
+            br = row.get("br") or 0
+            reached = row.get("flac") if lv == "lossless" else br >= target.get(lv, 0)
+            if reached:
+                hits += 1
+                best = max(best, br)
+        summary[lv] = {"br": best, "hits": hits, "total": len(rows)}
+
+    max_br = max((r["maxBr"] for r in rows), default=0)
+    has_flac = any(r["flac"] for r in rows)
+    best = ""
+    for lv in PROBE_LEVELS:
+        if summary[lv]["br"] >= max_br and (max_br or has_flac) and summary[lv]["hits"]:
+            best = lv
+            break
+    if has_flac:
+        best = "lossless"
+
+    # VIP 曲目单独看：有 fee=1 的样本时，它的上限才代表会员权益
+    vip = [r for r in rows if r.get("fee") == 1]
+    free = [r for r in rows if r.get("fee") not in (1, 4)]
+    vip_max = max((r["maxBr"] for r in vip), default=0)
+    free_max = max((r["maxBr"] for r in free), default=0)
+
+    if has_flac:
+        verdict = "lossless"
+    elif max_br >= 320000:
+        verdict = "hq"
+    elif max_br > 0:
+        verdict = "standard"
+    else:
+        verdict = "none"
+
+    if vip_max >= 320000:
+        vip_state = "ok"
+    elif vip_max > 0:
+        vip_state = "limited"
+    else:
+        vip_state = "unknown" if not vip else "none"
+
+    return {
+        "samples": rows,
+        "levels": summary,
+        "best": best,
+        "maxBr": max_br,
+        "flac": has_flac,
+        "verdict": verdict,
+        "vipState": vip_state,
+        "vipMaxBr": vip_max,
+        "freeMaxBr": free_max,
+        "fromLibrary": bool(samples and samples[0].get("storedBr")),
+    }
+
+
+# ------------------------------------------------------------------ 本地歌单
+PLAYLISTS_LOCK = threading.Lock()
+
+
+def load_playlists() -> list[dict]:
+    try:
+        with open(PLAYLISTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    pls = data.get("playlists") if isinstance(data, dict) else data
+    return [p for p in (pls or []) if isinstance(p, dict) and p.get("id")]
+
+
+def save_playlists(pls: list[dict]):
+    tmp = PLAYLISTS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"playlists": pls}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PLAYLISTS_FILE)
+
+
+def track_index() -> dict:
+    """(专辑目录, 文件名) -> 可直接播放的曲目信息。"""
+    idx = {}
+    for a in scan_library():
+        for t in a.get("tracks") or []:
+            idx[(a["dir"], t["file"])] = {
+                "dir": a["dir"],
+                "file": t["file"],
+                "id": t.get("id"),
+                "title": t.get("title") or t["file"],
+                "artist": t.get("artist") or a.get("artist") or "",
+                "duration": t.get("duration") or 0,
+                "url": t["url"],
+                "lrcUrl": t.get("lrcUrl") or "",
+                "cover": a.get("cover") or "",
+                "album": a.get("name") or "",
+            }
+    return idx
+
+
+def playlist_detail(pl: dict, idx: dict | None = None) -> dict:
+    """把歌单里的 (目录, 文件) 引用解析成当前可播放的曲目。"""
+    idx = idx if idx is not None else track_index()
+    tracks, missing = [], 0
+    for ref in pl.get("tracks") or []:
+        hit = idx.get((ref.get("dir") or "", ref.get("file") or ""))
+        if not hit:
+            missing += 1
+            continue
+        tracks.append(hit)
+    return {
+        "id": pl.get("id"),
+        "name": pl.get("name") or "未命名歌单",
+        "createdAt": pl.get("createdAt") or "",
+        "count": len(tracks),
+        "missing": missing,
+        "tracks": tracks,
+    }
+
+
+def new_playlist_id() -> str:
+    return "pl_" + uuid.uuid4().hex[:10]
+
+
+# ------------------------------------------------------------------ 一键浏览器登录（CDP 取 Cookie）
+BROWSER_LOCK = threading.Lock()
+BROWSER_JOB: dict = {"state": "idle", "msg": "", "login": None}
+
+
+def find_browser() -> str | None:
+    """按常见安装位置找 Edge / Chrome。"""
+    envs = [
+        r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+        r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+        r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe",
+        r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+        r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+        r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+    ]
+    for raw in envs:
+        p = os.path.expandvars(raw)
+        if p and "%" not in p and os.path.isfile(p):
+            return p
+    return None
+
+
+def free_port(start: int = 9400) -> int:
+    for p in range(start, start + 80):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    return 0
+
+
+def _cdp_json(port: int, path: str, timeout: float = 2.0):
+    import urllib.request
+
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _set_browser(state: str, msg: str = "", login=None):
+    with BROWSER_LOCK:
+        BROWSER_JOB.update(state=state, msg=msg, login=login)
+
+
+def _browser_worker(port: int, proc):
+    """等用户在那个窗口里登录，然后用 CDP 读 MUSIC_U 导入。
+
+    MUSIC_U 是 HttpOnly，document.cookie 读不到，
+    但 CDP 的 Storage.getCookies 能拿到（这是调试协议的正常能力）。
+    """
+    import websocket
+
+    try:
+        wsurl = ""
+        for _ in range(80):  # 最多约 40 秒等浏览器起来
+            if proc.poll() is not None:
+                _set_browser("closed", "浏览器窗口已关闭")
+                return
+            try:
+                for t in _cdp_json(port, "/json/list"):
+                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                        wsurl = t["webSocketDebuggerUrl"]
+                        break
+            except Exception:
+                pass
+            if wsurl:
+                break
+            time.sleep(0.5)
+        if not wsurl:
+            _set_browser("fail", "连不上浏览器调试端口，请重试")
+            return
+
+        ws = websocket.create_connection(wsurl, timeout=10)
+        try:
+            deadline = time.time() + 480  # 8 分钟够慢慢登录
+            method = "Storage.getCookies"
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    _set_browser("closed", "浏览器窗口已关闭")
+                    return
+                try:
+                    ws.send(json.dumps({"id": 1, "method": method}))
+                    d = json.loads(ws.recv())
+                except Exception:
+                    time.sleep(1)
+                    continue
+                if d.get("error") and method == "Storage.getCookies":
+                    method = "Network.getCookies"  # 老内核兜底
+                    continue
+                cookies = (d.get("result") or {}).get("cookies") or []
+                jar = {c.get("name"): c.get("value") for c in cookies if c.get("name")}
+                mu = jar.get("MUSIC_U")
+                if mu:
+                    raw = f"MUSIC_U={mu}"
+                    if jar.get("__csrf"):
+                        raw += f"; __csrf={jar['__csrf']}"
+                    try:
+                        with API_LOCK:
+                            CLIENT.save_cookies_from_header(raw)
+                            st = CLIENT.login_status()
+                    except Exception as e:
+                        _set_browser("fail", f"{type(e).__name__}: {e}")
+                        return
+                    if not st.get("logged") and CLIENT.user:
+                        st = {"logged": True, "user": CLIENT.user, "cached": True}
+                    if st.get("logged"):
+                        _set_browser("ok", "登录成功", st)
+                    else:
+                        _set_browser("fail", "拿到 Cookie 但网易校验未通过（可能已过期）")
+                    return
+                time.sleep(1.2)
+            _set_browser("timeout", "等太久没检测到登录，请重试")
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+    except Exception as e:
+        _set_browser("fail", f"{type(e).__name__}: {e}")
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------------ HTTP 服务
+class Handler(BaseHTTPRequestHandler):
+    server_version = "NeteaseAlbumTool/1.0"
+    protocol_version = "HTTP/1.1"
+    # 半开连接（比如浏览器被强杀、网线拔掉）最多占线程 60 秒
+    timeout = 60
+
+    # ---------- 输出助手 ----------
+    def _send(self, body: bytes, ctype: str, status: int = 200, extra: dict | None = None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj, status: int = 200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send(data, "application/json; charset=utf-8", status)
+
+    def _err(self, msg: str, status: int = 400):
+        self._json({"ok": False, "error": msg}, status)
+
+    def log_message(self, fmt, *args):
+        if os.environ.get("NCM_DEBUG"):
+            sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+
+    # ---------- 路由 ----------
+    def do_GET(self):
+        try:
+            self._route_get()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                self._err(_err_text(e), 500)
+            except Exception:
+                pass
+
+    def do_POST(self):
+        try:
+            self._route_post()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                self._err(_err_text(e), 500)
+            except Exception:
+                pass
+
+    def _body(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        raw = self.rfile.read(n)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {}
+
+    def _browser_status(self):
+        """一键登录的进度快照。GET / POST 都允许，前端怎么调都不会 404。"""
+        with BROWSER_LOCK:
+            return self._json(
+                {
+                    "ok": True,
+                    "state": BROWSER_JOB.get("state"),
+                    "msg": BROWSER_JOB.get("msg"),
+                    "login": BROWSER_JOB.get("login"),
+                }
+            )
+
+    def _route_get(self):
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        qs = {}
+        for part in (parsed.query or "").split("&"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                qs[unquote(k)] = unquote(v)
+
+        if path in ("/", "/index.html"):
+            return self._static("index.html")
+        if path.startswith("/static/"):
+            return self._static(path[len("/static/"):])
+        if path.startswith("/media/"):
+            rel = path[len("/media/"):]
+            return self._serve_media(rel)
+        if path == "/api/state":
+            return self._json({
+                "ok": True,
+                "login": get_login(),
+                "albums": scan_library(),
+                "settings": load_settings(),
+                "hasMutagen": HAVE_MUTAGEN,
+                "libraryPath": lib_dir(),
+            })
+        if path == "/api/library":
+            return self._json({"ok": True, "albums": scan_library()})
+        if path == "/api/jobs":
+            with JOBS_LOCK:
+                jobs = sorted(JOBS.values(), key=lambda j: j.created, reverse=True)
+                return self._json({"ok": True, "jobs": [j.snapshot() for j in jobs[:12]]})
+        if path == "/api/login/qr":
+            kind = qs.get("kind", "netease")
+            r = CLIENT.qr_unikey(kind)
+            if r.get("code") != 200:
+                return self._err(r.get("msg") or "无法获取二维码")
+            url = f"https://music.163.com/login?codekey={r['key']}"
+            img = qr_data_url(url)
+            return self._json(
+                {"ok": True, "key": r["key"], "url": url, "img": img, "qrReady": bool(img)}
+            )
+        if path == "/api/login/check":
+            key = qs.get("key", "")
+            kind = qs.get("kind", "netease")
+            if not key:
+                return self._err("缺少 key")
+            r = CLIENT.qr_check(key, kind)
+            if r.get("code") == 803:
+                st = get_login()
+                return self._json({"ok": True, "code": 803, "login": st})
+            return self._json({"ok": True, "code": r["code"]})
+        if path == "/api/playlists":
+            idx = track_index()
+            with PLAYLISTS_LOCK:
+                pls = load_playlists()
+            return self._json({
+                "ok": True,
+                "playlists": [playlist_detail(p, idx) for p in pls],
+            })
+        if path == "/api/playlists/m3u":
+            pid = qs.get("id", "")
+            with PLAYLISTS_LOCK:
+                pl = next((p for p in load_playlists() if p.get("id") == pid), None)
+            if not pl:
+                return self._err("歌单不存在", 404)
+            root = lib_dir()
+            lines = ["#EXTM3U"]
+            for ref in pl.get("tracks") or []:
+                fp = os.path.join(root, ref.get("dir") or "", ref.get("file") or "")
+                if not os.path.exists(fp):
+                    continue
+                lines.append(f"#EXTINF:-1,{ref.get('title') or ref.get('file')}")
+                lines.append(fp)
+            body = ("\n".join(lines) + "\n").encode("utf-8-sig")
+            fname = quote(f"{pl.get('name') or 'playlist'}.m3u8")
+            return self._send(
+                body,
+                "audio/x-mpegurl; charset=utf-8",
+                extra={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+            )
+        if path == "/api/quality/probe":
+            sid = (qs.get("id") or "").strip()
+            st = get_login()
+            try:
+                res = run_probe(sid)
+            except Exception as e:
+                return self._err(_err_text(e))
+            return self._json({"ok": True, "login": st, "song": sid, **res})
+        if path == "/api/lyric":
+            p = qs.get("p", "")
+            fp = self._safe_lib_path(p)
+            if not fp or not os.path.exists(fp):
+                return self._json({"ok": True, "lrc": ""})
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                return self._json({"ok": True, "lrc": f.read()})
+        if path == "/api/album/zip":
+            return self._zip(qs.get("dir", ""))
+        if path == "/api/login/browser/status":
+            return self._browser_status()
+        if path == "/api/album/reveal":
+            return self._err("请用 POST")
+        return self._err(f"未知接口 {self.command} {path}", 404)
+
+    def _route_post(self):
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        body = self._body()
+
+        if path == "/api/album/preview":
+            return self._preview(body)
+        if path == "/api/artist/preview":
+            return self._artist_preview(body)
+        if path == "/api/artist/download":
+            return self._artist_download(body)
+        if path == "/api/playlist/preview":
+            return self._playlist_preview(body)
+        if path == "/api/playlist/download":
+            return self._playlist_download(body)
+        if path == "/api/job/cancel":
+            jid = str(body.get("id") or "")
+            with JOBS_LOCK:
+                j = JOBS.get(jid)
+            if not j:
+                return self._err("任务不存在")
+            j.cancel()
+            return self._json({"ok": True})
+        if path == "/api/album/download":
+            return self._download_start(body)
+        if path == "/api/login/cookie":
+            n = CLIENT.save_cookies_from_header(str(body.get("cookie") or ""))
+            st = get_login()
+            if not st.get("logged"):
+                return self._json({"ok": False, "error": "Cookie 无效或已过期", "login": st})
+            return self._json({"ok": True, "count": n, "login": st})
+        if path == "/api/login/browser":
+            with BROWSER_LOCK:
+                if BROWSER_JOB.get("state") == "running":
+                    return self._json({"ok": True, "state": "running"})
+            exe = find_browser()
+            if not exe:
+                return self._err("没找到 Edge 或 Chrome，请改用粘贴 Cookie")
+            try:
+                import websocket  # noqa: F401
+            except Exception:
+                return self._err("缺少 websocket-client，请执行：python -m pip install websocket-client")
+            port = free_port()
+            if not port:
+                return self._err("没有可用端口，请重试")
+            profile = os.path.join(ROOT, "data", "browser-profile")
+            os.makedirs(profile, exist_ok=True)
+            try:
+                proc = subprocess.Popen(
+                    [
+                        exe,
+                        f"--remote-debugging-port={port}",
+                        f"--user-data-dir={profile}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--new-window",
+                        "https://music.163.com/#/login",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception as e:
+                return self._err(f"启动浏览器失败：{e}")
+            _set_browser("running", "请在弹出的浏览器窗口里登录")
+            threading.Thread(target=_browser_worker, args=(port, proc), daemon=True).start()
+            return self._json({"ok": True, "state": "running"})
+        if path == "/api/login/browser/status":
+            return self._browser_status()
+        if path == "/api/logout":
+            CLIENT.logout()
+            return self._json({"ok": True, "login": {"logged": False}})
+        if path == "/api/album/reveal":
+            d = str(body.get("dir") or "")
+            fp = self._safe_lib_path(d)
+            if not fp or not os.path.isdir(fp):
+                return self._err("目录不存在")
+            return self._json({"ok": True, "opened": reveal(fp)})
+        if path == "/api/playlists/create":
+            name = str(body.get("name") or "").strip() or "新歌单"
+            with PLAYLISTS_LOCK:
+                pls = load_playlists()
+                pl = {
+                    "id": new_playlist_id(),
+                    "name": name[:60],
+                    "createdAt": time.strftime("%Y-%m-%d %H:%M"),
+                    "tracks": [],
+                }
+                pls.append(pl)
+                save_playlists(pls)
+            return self._json({"ok": True, "id": pl["id"], "name": pl["name"]})
+        if path == "/api/playlists/rename":
+            pid = str(body.get("id") or "")
+            name = str(body.get("name") or "").strip()
+            if not name:
+                return self._err("名称不能为空")
+            with PLAYLISTS_LOCK:
+                pls = load_playlists()
+                hit = next((p for p in pls if p.get("id") == pid), None)
+                if not hit:
+                    return self._err("歌单不存在", 404)
+                hit["name"] = name[:60]
+                save_playlists(pls)
+            return self._json({"ok": True, "name": name[:60]})
+        if path == "/api/playlists/delete":
+            pid = str(body.get("id") or "")
+            with PLAYLISTS_LOCK:
+                pls = load_playlists()
+                left = [p for p in pls if p.get("id") != pid]
+                if len(left) == len(pls):
+                    return self._err("歌单不存在", 404)
+                save_playlists(left)
+            return self._json({"ok": True})
+        if path == "/api/playlists/add":
+            pid = str(body.get("id") or "")
+            refs = body.get("tracks") or []
+            if not isinstance(refs, list) or not refs:
+                return self._err("没有要加入的曲目")
+            added, dup = 0, 0
+            with PLAYLISTS_LOCK:
+                pls = load_playlists()
+                pl = next((p for p in pls if p.get("id") == pid), None)
+                if not pl:
+                    return self._err("歌单不存在", 404)
+                have = {(r.get("dir"), r.get("file")) for r in pl.get("tracks") or []}
+                for r in refs:
+                    key = (str(r.get("dir") or ""), str(r.get("file") or ""))
+                    if not key[0] or not key[1]:
+                        continue
+                    if key in have:
+                        dup += 1
+                        continue
+                    have.add(key)
+                    pl.setdefault("tracks", []).append({
+                        "dir": key[0],
+                        "file": key[1],
+                        "title": str(r.get("title") or "")[:200],
+                    })
+                    added += 1
+                save_playlists(pls)
+            return self._json({"ok": True, "added": added, "dup": dup,
+                               "count": len(pl.get("tracks") or [])})
+        if path == "/api/playlists/remove":
+            pid = str(body.get("id") or "")
+            dir_ = str(body.get("dir") or "")
+            file_ = str(body.get("file") or "")
+            with PLAYLISTS_LOCK:
+                pls = load_playlists()
+                pl = next((p for p in pls if p.get("id") == pid), None)
+                if not pl:
+                    return self._err("歌单不存在", 404)
+                before = len(pl.get("tracks") or [])
+                pl["tracks"] = [r for r in pl.get("tracks") or []
+                                if not (r.get("dir") == dir_ and r.get("file") == file_)]
+                save_playlists(pls)
+            return self._json({"ok": True, "removed": before - len(pl["tracks"])})
+        if path == "/api/pick-dir":
+            start = str(body.get("start") or lib_dir())
+            picked = pick_directory(start)
+            if picked is None:
+                return self._err("打不开系统选择框，请直接把路径粘贴到输入框")
+            return self._json({"ok": True, "path": picked})
+        if path == "/api/settings":
+            s = load_settings()
+            if body.get("quality") in QUALITY:
+                s["quality"] = body["quality"]
+            if "libraryDir" in body:
+                raw = str(body.get("libraryDir") or "").strip().strip('"')
+                if not raw:
+                    s.pop("libraryDir", None)
+                else:
+                    p = os.path.abspath(os.path.expanduser(raw))
+                    try:
+                        os.makedirs(p, exist_ok=True)
+                        probe = os.path.join(p, ".ncm_write_test")
+                        with open(probe, "w", encoding="utf-8") as f:
+                            f.write("ok")
+                        os.remove(probe)
+                    except Exception as e:
+                        return self._err(f"这个目录不可写：{e}")
+                    s["libraryDir"] = p
+            save_settings(s)
+            return self._json({
+                "ok": True,
+                "settings": s,
+                "libraryPath": lib_dir(),
+                "albums": len(scan_library()),
+            })
+        if path == "/api/shutdown":
+            self._json({"ok": True})
+            threading.Timer(0.4, lambda: os._exit(0)).start()
+            return
+        return self._err("not found", 404)
+
+    # ---------- 具体处理 ----------
+    def _artist_preview(self, body):
+        raw = str(body.get("id") or body.get("url") or "").strip()
+        aid = parse_artist_id(raw) or (raw if raw.isdigit() else None)
+        if not aid:
+            return self._err("没识别出歌手 ID，请粘贴形如 https://music.163.com/#/artist/album?id=123456 的链接")
+        try:
+            with API_LOCK:
+                d = CLIENT.artist_all_albums(aid)
+        except Exception as e:
+            return self._err(f"获取歌手专辑失败：{_err_text(e)}")
+        artist = d.get("artist") or {}
+        albums = d.get("albums") or []
+        if not albums:
+            return self._err("这位歌手没有可下载的专辑")
+
+        lib = {str(a.get("id")): (a.get("count") or 0) for a in scan_library()}
+        out = []
+        for a in albums:
+            pt = a.get("publishTime")
+            size = as_int(a.get("size") or 0, 0)
+            have = lib.get(str(a.get("id")), 0)
+            out.append({
+                "id": a.get("id"),
+                "name": a.get("name") or "",
+                "cover": cover_big(a.get("picUrl") or "", 300),
+                "year": time.strftime("%Y", time.localtime(pt / 1000)) if pt else "",
+                "type": a.get("type") or "专辑",
+                "count": size,
+                "downloaded": have,
+                "complete": bool(size) and have >= size,
+            })
+        avatar = artist.get("picUrl") or artist.get("avatar") or artist.get("img1v1Url") or ""
+        return self._json({
+            "ok": True,
+            "artist": {
+                "id": artist.get("id") or aid,
+                "name": artist.get("name") or "",
+                "avatar": cover_big(avatar, 300),
+                "albumSize": artist.get("albumSize") or len(out),
+                "briefDesc": artist.get("briefDesc") or "",
+            },
+            "albums": out,
+            "total": len(out),
+            "settings": load_settings(),
+        })
+
+    def _artist_download(self, body):
+        raw = str(body.get("id") or body.get("url") or "").strip()
+        aid = parse_artist_id(raw) or (raw if raw.isdigit() else None)
+        if not aid:
+            return self._err("歌手 ID 无效")
+        only = [str(x) for x in (body.get("albums") or [])]
+        try:
+            with API_LOCK:
+                d = CLIENT.artist_all_albums(aid)
+        except Exception as e:
+            return self._err(f"获取歌手专辑失败：{_err_text(e)}")
+        artist = d.get("artist") or {}
+        albums = [a for a in (d.get("albums") or []) if not only or str(a.get("id")) in only]
+        if not albums:
+            return self._err("没有选中任何专辑")
+        quality = body.get("quality") or load_settings().get("quality") or "320"
+        avatar = artist.get("picUrl") or artist.get("avatar") or artist.get("img1v1Url") or ""
+        job = BatchJob(
+            {"name": artist.get("name") or "歌手", "avatar": cover_big(avatar, 200)},
+            albums, quality, bool(body.get("force")),
+        )
+        with JOBS_LOCK:
+            JOBS[job.id] = job
+        job.start()
+        return self._json({"ok": True, "job": job.snapshot()})
+
+    # ---------- 歌单 ----------
+    def _playlist_preview(self, body):
+        raw = str(body.get("id") or body.get("url") or "").strip()
+        pid = parse_playlist_id(raw) or (raw if raw.isdigit() else None)
+        if not pid:
+            return self._err("没识别出歌单 ID，请粘贴形如 https://music.163.com/#/playlist?id=123456 的链接")
+        try:
+            with API_LOCK:
+                d = CLIENT.playlist(pid)
+        except Exception as e:
+            return self._err(f"获取歌单失败：{_err_text(e)}")
+
+        pl = d.get("playlist") or {}
+        songs = d.get("songs") or []
+        if not pl:
+            return self._err(f"没找到歌单 {pid}，私密歌单需要先登录")
+        if not songs:
+            return self._err("这个歌单是空的")
+
+        have_ids = set()
+        for a in scan_library():
+            for t in a["tracks"]:
+                have_ids.add(str(t.get("id")))
+
+        tracks = []
+        have = 0
+        for s in songs:
+            sid = s.get("id")
+            al = s.get("al") or {}
+            if not al.get("id"):
+                continue
+            ex = str(sid) in have_ids
+            have += 1 if ex else 0
+            tracks.append({
+                "id": sid,
+                "title": s.get("name") or "",
+                "artist": " / ".join([a.get("name") for a in (s.get("ar") or []) if a.get("name")]) or "未知",
+                "album": al.get("name") or "",
+                "albumId": al.get("id"),
+                "duration": s.get("dt") or 0,
+                "fee": s.get("fee"),
+                "exists": ex,
+            })
+        if not tracks:
+            return self._err("这个歌单里的曲目都没有专辑归属，暂不支持")
+
+        albums, _ = playlist_groups(songs)
+        creator = pl.get("creator") or {}
+        return self._json({
+            "ok": True,
+            "playlist": {
+                "id": pl.get("id") or pid,
+                "name": pl.get("name") or "歌单",
+                "cover": cover_big(pl.get("coverImgUrl") or "", 500),
+                "creator": creator.get("nickname") or "",
+                "creatorAvatar": cover_big(creator.get("avatarUrl") or "", 100),
+                "count": len(tracks),
+                "total": d.get("total") or len(tracks),
+                "albumCount": len(albums),
+                "description": pl.get("description") or "",
+                "playCount": pl.get("playCount") or 0,
+                "updateTime": pl.get("updateTime") or 0,
+            },
+            "tracks": tracks,
+            "stats": {"have": have, "total": len(tracks)},
+            "settings": load_settings(),
+        })
+
+    def _playlist_download(self, body):
+        raw = str(body.get("id") or body.get("url") or "").strip()
+        pid = parse_playlist_id(raw) or (raw if raw.isdigit() else None)
+        if not pid:
+            return self._err("歌单 ID 无效")
+        raw_only = body.get("tracks")
+        only = {str(x) for x in (raw_only or [])}
+        if raw_only is not None and not only:
+            return self._err("没有选中任何曲目")
+        try:
+            with API_LOCK:
+                d = CLIENT.playlist(pid)
+        except Exception as e:
+            return self._err(f"获取歌单失败：{_err_text(e)}")
+
+        songs = [s for s in (d.get("songs") or []) if not only or str(s.get("id")) in only]
+        if not songs:
+            return self._err("没有选中任何曲目")
+        albums, picks = playlist_groups(songs)
+        if not albums:
+            return self._err("这些曲目没有专辑归属，暂不支持")
+
+        quality = body.get("quality") or load_settings().get("quality") or "320"
+        pl = d.get("playlist") or {}
+        job = BatchJob(
+            {"name": pl.get("name") or "歌单", "avatar": cover_big(pl.get("coverImgUrl") or "", 200)},
+            albums, quality, bool(body.get("force")), picks=picks, kind="playlist",
+        )
+        with JOBS_LOCK:
+            JOBS[job.id] = job
+        job.start()
+        return self._json({"ok": True, "job": job.snapshot()})
+
+    def _preview(self, body):
+        raw = str(body.get("id") or body.get("url") or "").strip()
+        if "playlist" in raw.lower():
+            return self._err("这是歌单链接，请用歌单下载（粘贴 /#/playlist?id=... ）")
+        aid = parse_album_id(raw)
+        if not aid:
+            return self._err("没识别出专辑 ID，请粘贴形如 https://music.163.com/#/album?id=123456 的链接")
+        try:
+            with API_LOCK:
+                d = CLIENT.album(aid)
+        except Exception as e:
+            return self._err(f"没找到专辑 {aid}：{_err_text(e)}")
+        album = d.get("album") or {}
+        songs = d.get("songs") or []
+        if not album:
+            return self._err("专辑不存在或已下架")
+
+        info = album_info_from(album, songs)
+        tracks = build_track_list(songs, album, library_index(aid))
+        return self._json({
+            "ok": True,
+            "album": {
+                "id": info["id"],
+                "name": info["name"],
+                "artist": info["artist"],
+                "year": info["year"],
+                "company": info["company"],
+                "description": info["description"],
+                "cover": cover_big(info["cover"], 600),
+                "count": len(tracks),
+                "downloaded": sum(1 for t in tracks if t["exists"]),
+            },
+            "tracks": tracks,
+            "settings": load_settings(),
+        })
+
+    def _download_start(self, body):
+        raw = str(body.get("id") or body.get("url") or "").strip()
+        aid = parse_album_id(raw)
+        if not aid:
+            return self._err("专辑 ID 无效")
+        try:
+            with API_LOCK:
+                d = CLIENT.album(aid)
+        except Exception as e:
+            return self._err(f"没找到专辑 {aid}：{_err_text(e)}")
+        album = d.get("album") or {}
+        songs = d.get("songs") or []
+        if not album or not songs:
+            return self._err("专辑不存在或已下架")
+
+        info = album_info_from(album, songs)
+        only = [str(x) for x in (body.get("tracks") or [])] or None
+        tracks = build_track_list(songs, album, library_index(aid), only)
+        if not tracks:
+            return self._err("没有可下载的曲目")
+
+        quality = body.get("quality") or load_settings().get("quality") or "320"
+        job = Job(info, tracks, quality, bool(body.get("force")))
+        with JOBS_LOCK:
+            JOBS[job.id] = job
+        job.start()
+        return self._json({"ok": True, "job": job.snapshot()})
+
+    # ---------- 文件服务 ----------
+    def _static(self, rel: str):
+        rel = rel.split("?")[0]
+        fp = os.path.normpath(os.path.join(STATIC, rel))
+        if not fp.startswith(STATIC) or not os.path.isfile(fp):
+            return self._err("not found", 404)
+        ctype = mimetypes.guess_type(fp)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript",):
+            ctype += "; charset=utf-8"
+        with open(fp, "rb") as f:
+            data = f.read()
+        self._send(data, ctype)
+
+    def _safe_lib_path(self, rel: str) -> str | None:
+        rel = unquote(rel).lstrip("/").replace("\\", "/")
+        root = lib_dir()
+        fp = os.path.normpath(os.path.join(root, rel))
+        if not fp.startswith(os.path.normpath(root)):
+            return None
+        return fp
+
+    def _serve_media(self, rel: str):
+        fp = self._safe_lib_path(rel)
+        if not fp or not os.path.isfile(fp):
+            return self._err("not found", 404)
+        ctype = mimetypes.guess_type(fp)[0] or "application/octet-stream"
+        if ctype == "audio/mpeg":
+            pass
+        size = os.path.getsize(fp)
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        status = 200
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), size - 1)
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.end_headers()
+        try:
+            with open(fp, "rb") as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(256 * 1024, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _zip(self, d: str):
+        fp = self._safe_lib_path(d)
+        if not fp or not os.path.isdir(fp):
+            return self._err("目录不存在")
+        name = os.path.basename(fp.rstrip("/\\")) or "album"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for base, _, files in os.walk(fp):
+                for fn in files:
+                    full = os.path.join(base, fn)
+                    rel = os.path.relpath(full, fp)
+                    try:
+                        z.write(full, arcname=os.path.join(name, rel))
+                    except OSError:
+                        pass
+        data = buf.getvalue()
+        fn_enc = quote(name + ".zip")
+        self._send(
+            data,
+            "application/zip",
+            extra={"Content-Disposition": f"attachment; filename=\"album.zip\"; filename*=UTF-8''{fn_enc}"},
+        )
+
+
+def reveal(path: str) -> bool:
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except Exception:
+        return False
+
+
+def pick_port(prefer: int = 8971) -> int:
+    for p in [prefer] + list(range(prefer + 1, prefer + 20)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    return 0
+
+
+class QuietServer(ThreadingHTTPServer):
+    """本地单机服务：浏览器提前断开（WinError 10053/10054）属于正常现象，
+    不该把 traceback 打到控制台。只有真正的 bug 才输出。"""
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            return
+        if os.environ.get("NCM_DEBUG"):
+            super().handle_error(request, client_address)
+
+    def handle_one_request(self):
+        # 读请求行阶段的对端断开（RST）由这里兜住
+        try:
+            super().handle_one_request()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    port = pick_port()
+    srv = QuietServer(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{port}/"
+    print("=" * 56)
+    print("  云笙 YunSheng 已启动")
+    print(f"  地址: {url}")
+    print(f"  音乐库: {lib_dir()}")
+    print(f"  标签写入: {'开启' if HAVE_MUTAGEN else '未安装 mutagen，跳过'}")
+    print(f"  扫码登录: {'可用' if HAVE_QRCODE else '缺少 qrcode，仅支持粘贴 Cookie'}")
+    print("  关闭窗口或按 Ctrl+C 退出")
+    print("=" * 56)
+    if os.environ.get("NCM_NO_BROWSER") != "1":
+        threading.Timer(0.8, lambda: reveal_url(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已退出")
+
+
+def reveal_url(url: str):
+    try:
+        import webbrowser
+
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()

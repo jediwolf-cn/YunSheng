@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>云笙 YunSheng · 网易云专辑下载与管理</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ec4141'/%3E%3Ctext x='16' y='23' font-size='18' text-anchor='middle' fill='white'%3E%E2%99%AA%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">♪</div>
+    <div class="brand-text">
+      <h1>云笙</h1>
+      <p>YunSheng</p>
+    </div>
+  </div>
+
+  <form class="addbar" id="addForm" autocomplete="off">
+    <input id="albumUrl" type="text" placeholder="粘贴专辑 / 歌手 / 歌单链接，如 /#/album?id=398706178 、 /#/artist/album?id=61908633 、 /#/playlist?id=3778678">
+    <select id="quality" title="下载音质">
+      <option value="320">极高 320K</option>
+      <option value="192">较高 192K</option>
+      <option value="128">标准 128K</option>
+      <option value="lossless">无损 FLAC（需会员）</option>
+    </select>
+    <button class="btn primary" type="submit" id="parseBtn">解析</button>
+  </form>
+
+  <div class="topright">
+    <button class="btn ghost" id="playlistsBtn" title="本地歌单">歌单</button>
+    <button class="btn ghost" id="probeBtn" title="检测当前账号实际能拿到哪些音质">音质检测</button>
+    <button class="btn ghost" id="openLibBtn" title="在文件管理器中打开音乐库">打开目录</button>
+    <button class="btn ghost" id="settingsBtn" title="设置">设置</button>
+    <button class="btn user" id="loginBtn">未登录</button>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- 音乐库列表 -->
+  <section id="libraryView">
+    <div class="section-head">
+      <h2>我的专辑 <span class="count" id="albumCount">0</span></h2>
+      <div class="section-tools">
+        <input class="lib-search" id="libSearch" type="search" placeholder="搜索专辑 / 歌手 / 曲目">
+        <select class="lib-select" id="artistFilter">
+          <option value="">全部歌手</option>
+        </select>
+        <select class="lib-select" id="sortBy">
+          <option value="time">最近下载</option>
+          <option value="name">专辑名</option>
+          <option value="artist">歌手</option>
+          <option value="count">曲目数</option>
+        </select>
+        <span class="hint" id="libFilterHint"></span>
+        <span class="hint" id="libPathHint"></span>
+        <button class="btn mini" id="rescanBtn">刷新</button>
+      </div>
+    </div>
+    <div class="grid" id="albumGrid"></div>
+    <div class="track-hits" id="trackHits" hidden></div>
+    <div class="empty" id="emptyState">
+      <div class="empty-icon">🎧</div>
+      <h3>还没有专辑</h3>
+      <p>把网易云专辑链接粘到上方输入框，点「解析专辑」就能下载到本地。</p>
+    </div>
+  </section>
+
+  <!-- 专辑详情 -->
+  <section id="albumView" hidden>
+    <button class="btn ghost back" id="backBtn">← 返回音乐库</button>
+    <div class="album-head">
+      <div class="album-cover big"><img id="avCover" alt=""></div>
+      <div class="album-info">
+        <h2 id="avName">—</h2>
+        <p class="album-artist" id="avArtist"></p>
+        <p class="album-meta" id="avMeta"></p>
+        <div class="album-actions">
+          <button class="btn primary" id="playAllBtn">▶ 播放全部</button>
+          <button class="btn" id="dlAllBtn">下载这张专辑</button>
+          <button class="btn" id="zipBtn">打包 ZIP</button>
+          <button class="btn" id="revealBtn">打开文件夹</button>
+          <button class="btn" id="addToPlBtn">加入歌单</button>
+        </div>
+      </div>
+    </div>
+    <div class="tracklist" id="trackList"></div>
+    <details class="desc" id="avDescWrap"><summary>专辑简介</summary><p id="avDesc"></p></details>
+  </section>
+</main>
+
+<!-- 播放器 -->
+<div class="player" id="player">
+  <div class="np-cover" id="npCover"><img id="npImg" alt=""><div class="np-mask">♪</div></div>
+  <div class="np-info">
+    <div class="np-title" id="npTitle">未在播放</div>
+    <div class="np-artist" id="npArtist">选择一张专辑开始</div>
+  </div>
+  <div class="player-center">
+    <div class="controls">
+      <button class="ctrl" id="modeBtn" title="播放模式">🔁</button>
+      <button class="ctrl" id="prevBtn" title="上一首">⏮</button>
+      <button class="ctrl play" id="playBtn" title="播放/暂停">▶</button>
+      <button class="ctrl" id="nextBtn" title="下一首">⏭</button>
+      <button class="ctrl" id="lyricBtn" title="歌词">词</button>
+    </div>
+    <div class="progress-row">
+      <span class="time" id="curTime">00:00</span>
+      <input type="range" id="seek" min="0" max="1000" value="0" step="1">
+      <span class="time" id="durTime">00:00</span>
+    </div>
+  </div>
+  <div class="player-right">
+    <button class="ctrl" id="volBtn" title="静音">🔊</button>
+    <input type="range" id="vol" min="0" max="100" value="100">
+  </div>
+  <div class="lyric-panel" id="lyricPanel">
+    <div class="lyric-inner" id="lyricInner">
+      <p class="lyric-empty">暂无歌词</p>
+    </div>
+  </div>
+</div>
+
+<div class="jobs" id="jobs"></div>
+<div class="toast" id="toast"></div>
+<div class="modal-root" id="modalRoot" hidden></div>
+<audio id="audio" preload="metadata"></audio>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
