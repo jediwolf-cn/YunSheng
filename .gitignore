@@ -1,6 +1,0 @@
-# 忽略 .workbuddy 目录
-.workbuddy/
-
-# 忽略所有 __pycache__ 目录（无论在哪一层）
-__pycache__/
-*.pyc
