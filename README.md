@@ -3,14 +3,15 @@
 粘贴网易云专辑、歌手或歌单链接，自动下载整张专辑并整理好封面、歌词、标签与播放列表；随后在浏览器里直接播放本地文件，也能一键打包拷走。
 
 ```
-双击 start.bat  →  浏览器自动打开 http://127.0.0.1:8971
+Windows：双击 start.bat   →  浏览器自动打开 http://127.0.0.1:8971
+Linux/macOS：./start.sh   →  同上
 ```
 
-> Windows 下双击即可，脚本会自动补齐缺失的 Python 依赖。其他平台或想手动启动：
+> 两个脚本都会先补齐缺失的 Python 依赖再启动，不用手动 `pip install`。也可以直接运行：
 
 ```bash
 python app.py                    # 手动启动
-NCM_NO_BROWSER=1 python app.py   # 不自动打开浏览器
+NCM_NO_BROWSER=1 python app.py   # 不自动打开浏览器（服务器 / 纯 SSH）
 ```
 
 ---
@@ -38,10 +39,31 @@ NCM_NO_BROWSER=1 python app.py   # 不自动打开浏览器
 ## 快速开始
 
 1. **准备 Python 3.10+**（Windows 安装时勾选 “Add python.exe to PATH”）。
-2. **双击 `start.bat`**：检查并安装 `requests`、`mutagen`、`qrcode`、`pillow`、`websocket-client`，默认源失败会自动改用清华镜像，然后启动服务并打开浏览器。
+2. **启动**：
+
+   | 系统 | 命令 | 说明 |
+   | --- | --- | --- |
+   | Windows | 双击 `start.bat` | 检查并安装 `requests`、`mutagen`、`qrcode`、`pillow`、`websocket-client`、`pypinyin` |
+   | Linux / macOS | `./start.sh` | 同上；系统 pip 被锁（PEP 668）时自动建 `.venv` 装到里面 |
+
+   默认源失败都会自动改用清华镜像，然后启动服务并打开浏览器。
 3. **粘链接 → 选音质 → 点「解析」**，弹窗里确认曲目即可开始下载。
 
 服务只监听 `127.0.0.1`，默认端口 8971，被占用时自动往后顺延（终端打印的地址就是实际地址）。关闭那个命令行窗口即停止服务。
+
+### Linux / macOS 补充
+
+```bash
+chmod +x start.sh      # 首次：给执行权限（用 bash start.sh 也可跳过）
+./start.sh
+```
+
+- **依赖装在哪儿**：优先用系统 `python3`；若 `pip install` 被 `externally-managed-environment` 拦下，会自动在项目下建 `.venv/` 并改用它。想强制走 venv，先 `python3 -m venv .venv` 再运行即可。
+- **缺 `python3-venv`**（Debian/Ubuntu）：`sudo apt install python3-venv`。
+- **「浏览…」选不了目录**：需要系统带 tkinter，`sudo apt install python3-tk`；装不了也没关系，直接把路径粘到输入框。
+- **纯 SSH / 容器没有图形界面**：一键登录和目录选择会不可用，程序会提示改用「粘贴 Cookie」，自己用浏览器访问终端打印的地址即可；建议加 `NCM_NO_BROWSER=1` 免得它尝试拉起浏览器。
+- **Linux 下文件名按字节截断**：中文 3 字节/字，ext4 单级名上限 255 字节，超长曲名会自动缩短，不会出现 `File name too long`。
+- **macOS**：`start.sh` 同样可用，Chrome / Edge 会从 `/Applications` 里找。
 
 ## 功能一览
 
@@ -50,7 +72,7 @@ NCM_NO_BROWSER=1 python app.py   # 不自动打开浏览器
 | 粘贴即下载 | 支持 `/#/album?id=xxx`、`album?id=xxx`，也可直接粘专辑 ID |
 | 歌手整站 | 歌手页链接自动翻页取全部专辑，可全选 / 只选未下载 / 只要专辑，并预估体积 |
 | 歌单下载 | 超 1000 首也能取全，逐首勾选、弹窗内搜歌，按所属专辑自动归位 |
-| 搜索筛选 | 按专辑名 / 歌手 / 曲目名实时过滤，按歌手下拉、多种排序 |
+| 搜索筛选 | 按专辑名 / 歌手 / 曲目名实时过滤；歌手筛选是整页多选，按首字母分组 |
 | 自动整理 | `library/歌手/专辑/` 下生成音频、`.lrc`、`cover.jpg`、`playlist.m3u8`、`album.json` |
 | 写入标签 | ID3/Vorbis 写入标题、艺术家、专辑、音轨号、封面、内嵌歌词（需 mutagen） |
 | 三种登录 | 真实浏览器一键登录（推荐）／ App 扫码 ／ 粘贴 Cookie |
@@ -93,7 +115,9 @@ NCM_NO_BROWSER=1 python app.py   # 不自动打开浏览器
 
 - 搜索框同时匹配**专辑名、歌手、曲目名**，输入即筛，无需回车；
 - 命中曲目时网格下方出现「曲目匹配 N 首」，点任意一条直接播放，整批命中曲目成为播放队列；
-- 「全部歌手」下拉按库里实际艺人生成，点专辑卡上的歌手名也能一键筛到该歌手；
+- 点「全部歌手」打开歌手选择层：整页列表、按拼音 / 英文首字母分组，可勾选多位歌手（也可全选当前搜索结果）；
+- 层内搜索框支持按名字片段或单个首字母过滤（输入 `z` 只看 Z 组），点字母条可直接跳组；
+- 点专辑卡上的歌手名仍是「一键筛到该歌手」，顶部按钮会显示已选人数；
 - 排序支持最近下载 / 专辑名 / 歌手 / 曲目数；按 `Esc` 清空搜索。
 
 ### 播放器
@@ -191,8 +215,11 @@ Music/
 ├─ app.py            # 本地 Web 服务 + 下载任务调度
 ├─ netease.py        # 网易云 API 客户端（weapi / eapi，纯 Python 实现）
 ├─ tagger.py         # 音频标签写入（mutagen）
+├─ start.bat         # Windows 启动脚本
+├─ start.sh          # Linux / macOS 启动脚本
 ├─ static/           # 前端页面
 ├─ library/          # 音乐库（可改到别处）
+├─ .venv/            # 可选：start.sh 在系统 pip 受限时创建的虚拟环境
 └─ data/             # 运行数据
    ├─ cookies.json   # 登录凭证，明文保存，勿外传
    ├─ settings.json  # 音质、音乐库路径
@@ -226,6 +253,23 @@ Music/
 **下载下来是 128K，我要 320K？**
 分两种情况：先确认顶栏音质已切到「极高 320K」（或「无损 FLAC」）；如果仍只有 128K，点「音质检测」看 VIP 专享曲目那一行——免费曲目能到 320K、VIP 曲目只有 128K，说明账号当前没有有效会员权益，这是服务端按曲目授权的，工具不会伪造。
 
+**Linux 上 `./start.sh` 报 `Permission denied`？**
+脚本还没有执行权限：`chmod +x start.sh`，或者直接 `bash start.sh`。
+
+**Linux 上 `pip install` 报 `externally-managed-environment`？**
+新版 Debian / Ubuntu / Fedora 禁止往系统 Python 里装包。`start.sh` 会自动改用项目下的 `.venv`；如果手动装：
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+**服务器上「打开文件夹」没反应、一键登录也用不了？**
+纯 SSH / 容器没有图形界面，`xdg-open` 和浏览器都起不来。把终端打印的地址用本机浏览器打开即可；登录改用「粘贴 Cookie」，或在有桌面的机器上完成登录后把 `data/cookies.json` 拷过来。
+
+**从 Windows 把整个目录搬到 Linux，音乐库路径失效？**
+`data/settings.json` 里的 `D:\...` 在 Linux 上不可用，程序会打印一行提示并回落到项目下的 `library/`。在「设置」里重新选一次目录就行，音频文件本身不受影响。
+
 **私密歌单 / 我喜欢的音乐能下吗？**
 需要先登录，且该歌单对当前账号可见。提示「没找到歌单」多半是没登录或歌单已删除。
 
@@ -248,10 +292,10 @@ Music/
 当前 `python` 指向的环境没装全，双击 `start.bat` 即可（只装缺的那几个）。手工安装：
 
 ```bash
-python -m pip install requests mutagen qrcode pillow websocket-client
+python -m pip install requests mutagen qrcode pillow websocket-client pypinyin
 ```
 
-机器上有多套 Python 时，`where python` 的第一个就是脚本会用的那个。缺 `qrcode` 仍可运行，只是登录时需改用「粘贴 Cookie」；缺 `websocket-client` 则无法使用一键登录。
+机器上有多套 Python 时，`where python` 的第一个就是脚本会用的那个。缺 `qrcode` 仍可运行，只是登录时需改用「粘贴 Cookie」；缺 `websocket-client` 则无法使用一键登录；缺 `pypinyin` 歌手分组会退化成 GB2312 近似（少数字归到 `#`）。
 
 ## 技术说明
 
@@ -259,6 +303,7 @@ python -m pip install requests mutagen qrcode pillow websocket-client
 - **eapi**：AES-128-ECB 加密客户端接口，用于取直链的「手机身份」通道，移动端权益在这条路上才被识别。
 - **CDP**：一键登录通过 Chrome DevTools Protocol 连接调试端口，读取 HttpOnly Cookie，避免手动复制。
 - **直链降级**：eapi → 网页 v1（带 level）→ 旧 `br` 接口，三级依次尝试；`freeTrialInfo` 存在即判定为试听片段。
+- **歌手分组**：优先用 `pypinyin` 取首字母；没装则用 GB2312 区位码反推声母，二级汉字（按部首排序）统一归 `#`，避免错分。
 
 ## 免责声明
 

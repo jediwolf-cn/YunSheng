@@ -14,7 +14,8 @@ const state = {
   jobStatus: {},
   currentAlbum: null,
   query: '',
-  artist: '',
+  artists: [],      // 已选歌手（多选）
+  artistsAll: [],   // 后端给的 [{name, count, initial}]
   sort: 'time',
 };
 
@@ -63,6 +64,7 @@ function esc(s) {
 async function loadState() {
   const d = await api('/api/state');
   state.albums = d.albums || [];
+  state.artistsAll = d.artists || [];
   state.login = d.login || { logged: false };
   state.settings = d.settings || { quality: '320' };
   $('#quality').value = state.settings.quality || '320';
@@ -101,17 +103,22 @@ const cardNodes = new Map();   // album.dir -> 已渲染卡片，复用节点避
 function renderLibrary() {
   const grid = $('#albumGrid');
   const all = state.albums || [];
-  updateArtistOptions(all);
+  // 库里已经没有的歌手（改名/删专辑）自动从筛选里剔掉
+  const valid = new Set((state.artistsAll || []).map((a) => a.name));
+  if (state.artists.some((n) => !valid.has(n))) {
+    state.artists = state.artists.filter((n) => valid.has(n));
+  }
+  updateArtistBtn();
   const albums = filteredAlbums();
   $('#albumCount').textContent = albums.length;
 
-  const filtering = !!(state.query || state.artist);
+  const filtering = !!(state.query || state.artists.length);
   const empty = $('#emptyState');
   empty.style.display = albums.length ? 'none' : 'block';
   if (!albums.length) {
     empty.querySelector('h3').textContent = filtering ? '没有匹配的专辑' : '还没有专辑';
     empty.querySelector('p').textContent = filtering
-      ? '换个关键词，或者把歌手筛选切回「全部歌手」。'
+      ? '换个关键词，或者点「全部歌手」清空歌手筛选。'
       : '把网易云专辑链接粘到上方输入框，点「解析」就能下载到本地。';
   }
   const hint = $('#libFilterHint');
@@ -184,8 +191,12 @@ function albumMatches(a, q) {
 function filteredAlbums() {
   const q = (state.query || '').trim().toLowerCase();
   let list = (state.albums || []).filter((a) => albumMatches(a, q));
-  if (state.artist) {
-    list = list.filter((a) => artistList(a).includes(state.artist));
+  const picked = state.artists || [];
+  if (picked.length) {
+    list = list.filter((a) => {
+      const names = artistList(a);
+      return picked.some((n) => names.includes(n));
+    });
   }
   const mode = state.sort || 'time';
   const cmp = {
@@ -202,20 +213,156 @@ function artistList(a) {
   return names.map((x) => String(x || '').trim()).filter(Boolean);
 }
 
-function updateArtistOptions(albums) {
-  const sel = $('#artistFilter');
-  if (!sel) return;
-  const names = new Set();
-  albums.forEach((a) => artistList(a).forEach((n) => names.add(n)));
-  const list = [...names].sort((x, y) => x.localeCompare(y, 'zh'));
-  const sig = list.join('|');
-  if (sel.dataset.sig === sig) return;
-  sel.dataset.sig = sig;
-  const cur = state.artist;
-  sel.innerHTML = '<option value="">全部歌手</option>' +
-    list.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
-  sel.value = list.includes(cur) ? cur : '';
-  if (cur && !list.includes(cur)) state.artist = '';
+function updateArtistBtn() {
+  const btn = $('#artistBtn');
+  const txt = $('#artistBtnText');
+  if (!btn || !txt) return;
+  const sel = state.artists || [];
+  let label = '全部歌手';
+  if (sel.length === 1) label = sel[0];
+  else if (sel.length > 1) label = `已选 ${sel.length} 位歌手`;
+  if (txt.textContent !== label) txt.textContent = label;
+  const title = sel.length
+    ? `${sel.length} 位：${sel.join('、')}`
+    : '按歌手筛选（可多选）';
+  if (btn.title !== title) btn.title = title;
+  btn.classList.toggle('on', sel.length > 0);
+}
+
+/* ---------------- 歌手多选（整页列表 + 首字母分组） ---------------- */
+function openArtistPicker() {
+  const all = state.artistsAll || [];
+  if (!all.length) {
+    toast('音乐库还是空的，先下载几张专辑');
+    return;
+  }
+  const root = $('#modalRoot');
+
+  const picked = new Set(state.artists || []);
+  const valid = new Set(all.map((a) => a.name));
+  [...picked].forEach((n) => { if (!valid.has(n)) picked.delete(n); });
+
+  const groups = new Map();
+  all.forEach((a) => {
+    if (!groups.has(a.initial)) groups.set(a.initial, []);
+    groups.get(a.initial).push(a);
+  });
+  const letters = [...groups.keys()];
+
+  root.hidden = false;
+  root.innerHTML = `
+    <div class="modal art-modal">
+      <div class="modal-head">
+        <h3>选择歌手</h3>
+        <button class="close-x" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <div class="art-bar">
+          <input class="art-search" id="artSearch" type="search"
+                 placeholder="搜索歌手，或输入首字母（如 z）">
+          <button class="btn mini" id="artAll">全选</button>
+          <button class="btn mini" id="artNone">清空</button>
+          <span class="art-count" id="artCount"></span>
+        </div>
+        <div class="art-letters" id="artLetters">
+          ${letters.map((L) => `<button class="art-letter" data-letter="${L}">${L}</button>`).join('')}
+        </div>
+        <div class="art-list" id="artList">
+          ${letters.map((L) => `
+            <section class="art-group" data-letter="${L}">
+              <h5>${L}</h5>
+              <div class="art-rows">
+                ${groups.get(L).map((a) => `
+                  <label class="art-row" data-name="${esc(a.name)}" data-initial="${a.initial}">
+                    <input type="checkbox" value="${esc(a.name)}"${picked.has(a.name) ? ' checked' : ''}>
+                    <span class="nm">${esc(a.name)}</span>
+                    <em>${a.count} 张</em>
+                  </label>`).join('')}
+              </div>
+            </section>`).join('')}
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close>取消</button>
+        <button class="btn primary" id="artApply">应用</button>
+      </div>
+    </div>`;
+
+  const list = $('#artList');
+  const boxes = () => [...root.querySelectorAll('.art-row input')];
+  const rows = () => [...root.querySelectorAll('.art-row')];
+
+  const syncCount = () => {
+    const n = boxes().filter((b) => b.checked).length;
+    $('#artCount').textContent = n ? `已选 ${n} / 共 ${all.length} 位` : `共 ${all.length} 位`;
+    $('#artApply').textContent = n ? `应用（${n} 位）` : '应用';
+  };
+
+  root.querySelectorAll('[data-close]').forEach((b) => (b.onclick = closeModal));
+  root.onclick = (e) => { if (e.target === root) closeModal(); };
+
+  // 搜索：单个字母只按首字母分组匹配，其余按名字片段
+  const search = $('#artSearch');
+  const applyFilter = () => {
+    const q = search.value.trim().toLowerCase();
+    const single = /^[a-z#]$/.test(q);
+    rows().forEach((row) => {
+      const name = row.dataset.name.toLowerCase();
+      const ini = row.dataset.initial.toLowerCase();
+      const hit = !q || (single ? ini === q : (name.includes(q) || ini === q));
+      row.style.display = hit ? '' : 'none';
+    });
+    root.querySelectorAll('.art-group').forEach((sec) => {
+      const has = [...sec.querySelectorAll('.art-row')].some((r) => r.style.display !== 'none');
+      sec.style.display = has ? '' : 'none';
+      const chip = root.querySelector(`.art-letter[data-letter="${sec.dataset.letter}"]`);
+      if (chip) chip.classList.toggle('dim', !has);
+    });
+    if (!rows().some((r) => r.style.display !== 'none')) {
+      // 完全没命中时给个提示，避免看起来像空白
+      $('#artCount').textContent = '没有匹配的歌手';
+    } else {
+      syncCount();
+    }
+  };
+  search.oninput = applyFilter;
+
+  // 字母跳转
+  root.querySelectorAll('.art-letter').forEach((chip) => {
+    chip.onclick = () => {
+      const sec = root.querySelector(`.art-group[data-letter="${chip.dataset.letter}"]`);
+      if (!sec || sec.style.display === 'none') return;
+      list.scrollTop = sec.offsetTop - 6;  // .art-list 是 offsetParent，直接用
+    };
+  });
+
+  boxes().forEach((b) => (b.onchange = syncCount));
+
+  $('#artAll').onclick = () => {
+    rows().forEach((r) => {
+      if (r.style.display !== 'none') r.querySelector('input').checked = true;
+    });
+    syncCount();
+  };
+  $('#artNone').onclick = () => {
+    boxes().forEach((b) => (b.checked = false));
+    syncCount();
+  };
+
+  $('#artApply').onclick = () => {
+    state.artists = boxes().filter((b) => b.checked).map((b) => b.value);
+    closeModal();
+    renderLibrary();
+    const n = state.artists.length;
+    toast(n ? `筛选 ${n} 位歌手` : '已显示全部歌手');
+  };
+
+  syncCount();
+  applyFilter();
+  search.focus();
+  // 重开时把视图带到第一个已勾选的歌手，省得从头翻
+  const firstChecked = rows().find((r) => r.querySelector('input').checked);
+  if (firstChecked) list.scrollTop = Math.max(0, firstChecked.offsetTop - 36);
 }
 
 function createCard() {
@@ -276,18 +423,17 @@ function patchCard(rec, a) {
 }
 
 function filterByArtist(name) {
-  state.artist = name || '';
+  state.artists = name ? [name] : [];
   state.query = '';
   const box = $('#libSearch');
   if (box) box.value = '';
-  const sel = $('#artistFilter');
-  if (sel) sel.value = state.artist;
   renderLibrary();
 }
 
 async function rescan(silent) {
   const d = await api('/api/library');
   state.albums = d.albums || [];
+  if (d.artists) state.artistsAll = d.artists;
   renderLibrary();
   if (silent !== true) toast('已刷新，共 ' + state.albums.length + ' 张专辑');
 }
@@ -1328,7 +1474,7 @@ $('#libSearch').onkeydown = (e) => {
     renderLibrary();
   }
 };
-$('#artistFilter').onchange = (e) => { state.artist = e.target.value; renderLibrary(); };
+$('#artistBtn').onclick = openArtistPicker;
 $('#sortBy').onchange = (e) => { state.sort = e.target.value; renderLibrary(); };
 $('#sortBy').value = state.sort;
 $('#openLibBtn').onclick = async () => {

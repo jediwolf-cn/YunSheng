@@ -35,6 +35,7 @@ python -c "import mutagen"  >nul 2>nul || set "MISSING=%MISSING% mutagen"
 python -c "import qrcode"   >nul 2>nul || set "MISSING=%MISSING% qrcode"
 python -c "import PIL"      >nul 2>nul || set "MISSING=%MISSING% pillow"
 python -c "import websocket" >nul 2>nul || set "MISSING=%MISSING% websocket-client"
+python -c "import pypinyin"  >nul 2>nul || set "MISSING=%MISSING% pypinyin"
 
 if not defined MISSING goto :deps_ok
 

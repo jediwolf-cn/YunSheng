@@ -1,0 +1,7 @@
+# 统一换行符，避免跨平台协作时 shell 脚本被改成 CRLF
+# （CRLF 的 start.sh 在 Linux 上会报 bad interpreter: /usr/bin/env bash^M）
+* text=auto
+*.sh  text eol=lf
+*.bat text eol=crlf
+*.py  text eol=lf
+*.md  text eol=lf

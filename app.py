@@ -84,9 +84,33 @@ PROBE_LEVELS = ["standard", "higher", "exhigh", "lossless"]
 
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".ape", ".wav", ".ogg", ".aac", ".wma"}
 
+# 精简版 Linux（容器 / 最小安装）常常没有 /etc/mime.types，mimetypes 会把音频
+# 判成 application/octet-stream，浏览器可能因此拒绝播放。这里显式登记一份。
+for _ext, _mime in (
+    (".mp3", "audio/mpeg"), (".flac", "audio/flac"), (".m4a", "audio/mp4"),
+    (".aac", "audio/aac"), (".ogg", "audio/ogg"), (".wav", "audio/wav"),
+    (".ape", "audio/x-ape"), (".wma", "audio/x-ms-wma"),
+    (".lrc", "text/plain"), (".m3u8", "application/vnd.apple.mpegurl"),
+    (".json", "application/json"), (".js", "text/javascript"),
+    (".css", "text/css"), (".svg", "image/svg+xml"), (".webp", "image/webp"),
+):
+    mimetypes.add_type(_mime, _ext)
+
 
 # ------------------------------------------------------------------ 工具函数
+# 只拦真正会造成麻烦的字符：跨平台都禁 / 与 NUL，其余符号（: * ? " < > |）在
+# Linux 上合法，但文件拷到 Windows 会炸，所以统一清掉，保证库可以跨盘搬运。
 _BAD = re.compile(r'[\\/:*?"<>|\r\n\t\x00-\x1f]')
+# POSIX 单个文件名上限 255 **字节**（不是字符）。中文 3 字节/字，90 字必然超，
+# 留出「01 - 」前缀和扩展名的余量后按 180 字节截断。
+_NAME_BYTES = 180
+
+
+def _clip_bytes(s: str, limit: int = _NAME_BYTES) -> str:
+    raw = s.encode("utf-8")
+    if len(raw) <= limit:
+        return s
+    return raw[:limit].decode("utf-8", "ignore").rstrip()
 
 
 def safe_name(text: str, fallback: str = "未命名", limit: int = 90) -> str:
@@ -95,6 +119,8 @@ def safe_name(text: str, fallback: str = "未命名", limit: int = 90) -> str:
     s = s.strip(". ")
     if len(s) > limit:
         s = s[:limit].rstrip()
+    if os.name != "nt":
+        s = _clip_bytes(s)
     return s or fallback
 
 
@@ -115,31 +141,69 @@ def human_size(n: int) -> str:
 
 PICK_DIR_SCRIPT = r"""
 import sys
-import tkinter as tk
-from tkinter import filedialog
 
-root = tk.Tk()
+try:
+    import tkinter as tk
+    from tkinter import filedialog
+except Exception:
+    sys.stderr.write("NO_TK")
+    raise SystemExit(3)
+
+try:
+    root = tk.Tk()
+except Exception:
+    sys.stderr.write("NO_DISPLAY")
+    raise SystemExit(4)
+
 root.withdraw()
-root.attributes("-topmost", True)
+try:
+    root.attributes("-topmost", True)
+except Exception:
+    pass
 start = sys.argv[1] if len(sys.argv) > 1 else None
 try:
-    path = filedialog.askdirectory(title="选择音乐库目录", initialdir=start)
+    path = filedialog.askdirectory(title="选择音乐库目录", initialdir=start or None)
 finally:
     root.destroy()
 sys.stdout.write(path or "")
 """
 
+# pick_directory 的失败原因，供接口层给出可操作的提示
+PICK_NO_TK = "no-tk"        # 没装 tkinter（Linux 上通常是缺 python3-tk）
+PICK_NO_DISPLAY = "no-gui"  # 有 tkinter 但没有图形界面（纯 SSH / 容器）
+LAST_PICK_ERROR = ""        # 最近一次 pick_directory 失败的原因
+
 
 def pick_directory(start: str = "") -> str | None:
-    """弹系统「选择文件夹」对话框。返回路径；取消返回空串；失败返回 None。"""
+    """弹系统「选择文件夹」对话框。
+
+    返回：选中的路径；取消返回空串；失败返回 None（原因见 LAST_PICK_ERROR）。
+    """
+    global LAST_PICK_ERROR
+    LAST_PICK_ERROR = ""
+    # Linux 无 DISPLAY 时干脆别启动子进程，省得等 300 秒超时
+    if os.name != "nt" and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        LAST_PICK_ERROR = PICK_NO_DISPLAY
+        return None
     args = [sys.executable, "-c", PICK_DIR_SCRIPT, start or ""]
     kw = {}
     if os.name == "nt":
         kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW，别闪黑框
+    env = dict(os.environ)
+    # 子进程按 UTF-8 输出，否则 LANG=C 的机器上中文路径会编码失败
+    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     try:
         r = subprocess.run(args, capture_output=True, text=True, timeout=300,
-                           encoding="utf-8", errors="replace", **kw)
+                           encoding="utf-8", errors="replace", env=env, **kw)
     except Exception:
+        LAST_PICK_ERROR = PICK_NO_DISPLAY
+        return None
+    err = (r.stderr or "").strip()
+    if "NO_TK" in err:
+        LAST_PICK_ERROR = PICK_NO_TK
+        return None
+    if r.returncode not in (0,) or "NO_DISPLAY" in err:
+        LAST_PICK_ERROR = PICK_NO_DISPLAY
         return None
     out = (r.stdout or "").strip()
     return out.splitlines()[-1].strip() if out else ""
@@ -158,10 +222,22 @@ def save_settings(s: dict):
         json.dump(s, f, ensure_ascii=False, indent=2)
 
 
+_WARNED_LIB = False
+
+
 def lib_dir() -> str:
     """当前音乐库根目录。每次现读设置，改完路径立即生效。"""
+    global _WARNED_LIB
     p = (load_settings().get("libraryDir") or "").strip()
     if not p:
+        return DEFAULT_LIB
+    # 从 Windows 迁移过来的设置里可能是 D:\Music\library。POSIX 会把它当成
+    # 相对路径，在当前目录下造出一个名叫 "D:\Music\library" 的怪目录，所以直接忽略。
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[\\/]", p):
+        if not _WARNED_LIB:
+            _WARNED_LIB = True
+            print(f"[提示] 设置里的音乐库路径 {p} 属于 Windows，本机不可用，"
+                  f"暂用 {DEFAULT_LIB}，可在设置里重新选择。")
         return DEFAULT_LIB
     try:
         return os.path.normpath(os.path.abspath(os.path.expanduser(p)))
@@ -834,6 +910,90 @@ def _http_get(url, retries: int = 2, **kw):
 
 
 # ------------------------------------------------------------------ 音乐库
+# 歌手名首字母：优先用 pypinyin（装了就更准），没装则用 GB2312 区位码近似。
+# 一级汉字（区位 16-55 区）在 GB2312 里基本按拼音排列，落点可反推声母；
+# 二级汉字按部首排序，反推不出拼音，直接归到 # 免得错进别的字母。
+try:  # 可选依赖，缺了不影响运行
+    from pypinyin import Style as _PinyinStyle
+    from pypinyin import lazy_pinyin as _lazy_pinyin
+
+    HAVE_PINYIN = True
+except Exception:  # pragma: no cover
+    HAVE_PINYIN = False
+
+_ARTIST_BOUNDS = [
+    (1601, "A"), (1637, "B"), (1833, "C"), (2078, "D"), (2274, "E"),
+    (2302, "F"), (2433, "G"), (2594, "H"), (2787, "J"), (3106, "K"),
+    (3212, "L"), (3472, "M"), (3635, "N"), (3722, "O"), (3730, "P"),
+    (3858, "Q"), (4027, "R"), (4086, "S"), (4390, "T"), (4558, "W"),
+    (4684, "X"), (4925, "Y"), (5249, "Z"),
+]
+
+
+def initial_of(text: str) -> str:
+    """取名字首字符的字母分组：中文按拼音声母，英文按字母，其它归 #。"""
+    s = str(text or "").strip()
+    if not s:
+        return "#"
+    ch = s[0]
+    if ch.isascii():
+        return ch.upper() if ch.isalpha() else "#"
+
+    if HAVE_PINYIN:
+        try:
+            py = _lazy_pinyin(ch, style=_PinyinStyle.FIRST_LETTER,
+                              errors=lambda _x: ["#"])
+            if py and py[0] and py[0][0].isascii() and py[0][0].isalpha():
+                return py[0][0].upper()
+        except Exception:
+            pass
+
+    try:
+        raw = ch.encode("gb2312")
+    except UnicodeEncodeError:
+        return "#"  # 韩文、生僻字、emoji 等
+    if len(raw) != 2:
+        return "#"
+    code = (raw[0] - 160) * 100 + (raw[1] - 160)
+    if code > 5590:
+        return "#"  # 二级汉字按部首排序，反推不可靠
+    out = "#"
+    for start, letter in _ARTIST_BOUNDS:
+        if code >= start:
+            out = letter
+        else:
+            break
+    return out
+
+
+def split_artists(album: dict) -> list[str]:
+    """从专辑记录里取出歌手名数组，兼容 artists 数组与 'A / B' 字符串。"""
+    names = album.get("artists")
+    if not isinstance(names, list) or not names:
+        names = str(album.get("artist") or "").split(" / ")
+    out, seen = [], set()
+    for n in names:
+        n = str(n or "").strip()
+        if n and n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def artist_index(albums: list[dict]) -> list[dict]:
+    """歌手清单 + 各自的专辑数 + 分组字母，已按字母/名称排好序。"""
+    counts: dict[str, int] = {}
+    for a in albums:
+        for n in split_artists(a):
+            counts[n] = counts.get(n, 0) + 1
+    rows = [
+        {"name": n, "count": c, "initial": initial_of(n)}
+        for n, c in counts.items()
+    ]
+    rows.sort(key=lambda r: (r["initial"] == "#", r["initial"], r["name"]))
+    return rows
+
+
 def scan_library() -> list[dict]:
     albums = []
     root = lib_dir()
@@ -1146,20 +1306,50 @@ BROWSER_JOB: dict = {"state": "idle", "msg": "", "login": None}
 
 
 def find_browser() -> str | None:
-    """按常见安装位置找 Edge / Chrome。"""
-    envs = [
-        r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
-        r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
-        r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe",
-        r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
-        r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
-        r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
-    ]
-    for raw in envs:
-        p = os.path.expandvars(raw)
-        if p and "%" not in p and os.path.isfile(p):
+    """按常见安装位置 / PATH 找 Edge、Chrome 或其它 Chromium 内核浏览器。"""
+    cands: list[str] = []
+    if os.name == "nt":
+        for raw in (
+            r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+            r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+            r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe",
+            r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+            r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+            r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+        ):
+            p = os.path.expandvars(raw)
+            if p and "%" not in p:
+                cands.append(p)
+    elif sys.platform == "darwin":
+        for app in ("Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser"):
+            cands.append(f"/Applications/{app}.app/Contents/MacOS/{app}")
+        cands.append(os.path.expanduser(
+            "~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+    else:
+        # Linux：优先 PATH，再兜底几个发行版常见位置
+        for name in (
+            "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+            "microsoft-edge", "microsoft-edge-stable", "brave-browser", "vivaldi-stable",
+        ):
+            hit = shutil.which(name)
+            if hit:
+                cands.append(hit)
+        cands += [
+            "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
+            "/snap/bin/chromium", "/opt/google/chrome/chrome",
+            "/var/lib/flatpak/exports/bin/com.google.Chrome",
+        ]
+    for p in cands:
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return None
+
+
+def has_display() -> bool:
+    """能否拉起图形界面程序（Linux 纯 SSH / 容器里通常是 False）。"""
+    if os.name == "nt" or sys.platform == "darwin":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
 def free_port(start: int = 9400) -> int:
@@ -1362,16 +1552,20 @@ class Handler(BaseHTTPRequestHandler):
             rel = path[len("/media/"):]
             return self._serve_media(rel)
         if path == "/api/state":
+            albums = scan_library()
             return self._json({
                 "ok": True,
                 "login": get_login(),
-                "albums": scan_library(),
+                "albums": albums,
+                "artists": artist_index(albums),
                 "settings": load_settings(),
                 "hasMutagen": HAVE_MUTAGEN,
                 "libraryPath": lib_dir(),
             })
         if path == "/api/library":
-            return self._json({"ok": True, "albums": scan_library()})
+            albums = scan_library()
+            return self._json({"ok": True, "albums": albums,
+                               "artists": artist_index(albums)})
         if path == "/api/jobs":
             with JOBS_LOCK:
                 jobs = sorted(JOBS.values(), key=lambda j: j.created, reverse=True)
@@ -1483,9 +1677,11 @@ class Handler(BaseHTTPRequestHandler):
             with BROWSER_LOCK:
                 if BROWSER_JOB.get("state") == "running":
                     return self._json({"ok": True, "state": "running"})
+            if not has_display():
+                return self._err("当前环境没有图形界面，请改用「粘贴 Cookie」登录")
             exe = find_browser()
             if not exe:
-                return self._err("没找到 Edge 或 Chrome，请改用粘贴 Cookie")
+                return self._err("没找到 Chrome / Edge / Chromium，请改用「粘贴 Cookie」")
             try:
                 import websocket  # noqa: F401
             except Exception:
@@ -1495,17 +1691,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("没有可用端口，请重试")
             profile = os.path.join(ROOT, "data", "browser-profile")
             os.makedirs(profile, exist_ok=True)
+            args = [
+                exe,
+                f"--remote-debugging-port={port}",
+                f"--user-data-dir={profile}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--new-window",
+                "https://music.163.com/#/login",
+            ]
+            # 以 root 跑的容器 / 服务器，Chromium 不加 --no-sandbox 会直接退出
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                args.insert(1, "--no-sandbox")
             try:
                 proc = subprocess.Popen(
-                    [
-                        exe,
-                        f"--remote-debugging-port={port}",
-                        f"--user-data-dir={profile}",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                        "--new-window",
-                        "https://music.163.com/#/login",
-                    ],
+                    args,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -1607,6 +1807,11 @@ class Handler(BaseHTTPRequestHandler):
             start = str(body.get("start") or lib_dir())
             picked = pick_directory(start)
             if picked is None:
+                if LAST_PICK_ERROR == PICK_NO_TK:
+                    return self._err("系统缺少 tkinter（Linux 请装 python3-tk），"
+                                     "请直接把路径粘贴到输入框")
+                if LAST_PICK_ERROR == PICK_NO_DISPLAY:
+                    return self._err("当前环境没有图形界面，请直接把路径粘贴到输入框")
                 return self._err("打不开系统选择框，请直接把路径粘贴到输入框")
             return self._json({"ok": True, "path": picked})
         if path == "/api/settings":
@@ -1894,9 +2099,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _safe_lib_path(self, rel: str) -> str | None:
         rel = unquote(rel).lstrip("/").replace("\\", "/")
-        root = lib_dir()
+        root = os.path.normpath(lib_dir())
         fp = os.path.normpath(os.path.join(root, rel))
-        if not fp.startswith(os.path.normpath(root)):
+        # 只比较字符串前缀会放过 /music/library2 这种同前缀的兄弟目录，
+        # POSIX 下更是直接越界（..\../ 之类的相对路径），用 commonpath 判定归属。
+        try:
+            if os.path.commonpath([root, fp]) != root:
+                return None
+        except ValueError:  # Windows 跨盘符
             return None
         return fp
 
@@ -1972,13 +2182,23 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def reveal(path: str) -> bool:
+    """在系统文件管理器里打开目录。"""
     try:
-        if sys.platform.startswith("win"):
+        if os.name == "nt":
             os.startfile(path)  # type: ignore[attr-defined]
         elif sys.platform == "darwin":
             subprocess.Popen(["open", path])
         else:
-            subprocess.Popen(["xdg-open", path])
+            # 桌面环境下 xdg-open 最通用；没有就按常见文件管理器依次试
+            for cmd in ("xdg-open", "gio", "nautilus", "dolphin", "thunar", "nemo"):
+                exe = shutil.which(cmd)
+                if not exe:
+                    continue
+                args = [exe, "open", path] if cmd == "gio" else [exe, path]
+                subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                return True
+            return False
         return True
     except Exception:
         return False
@@ -2032,7 +2252,12 @@ def main():
     print(f"  扫码登录: {'可用' if HAVE_QRCODE else '缺少 qrcode，仅支持粘贴 Cookie'}")
     print("  关闭窗口或按 Ctrl+C 退出")
     print("=" * 56)
-    if os.environ.get("NCM_NO_BROWSER") != "1":
+    if os.environ.get("NCM_NO_BROWSER") == "1":
+        pass
+    elif not has_display():
+        # 没有图形界面时别让 webbrowser 去拉 w3m/lynx，那会直接占住终端
+        print("  未检测到图形界面，请手动在浏览器打开上面的地址")
+    else:
         threading.Timer(0.8, lambda: reveal_url(url)).start()
     try:
         srv.serve_forever()
