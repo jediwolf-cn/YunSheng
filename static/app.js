@@ -93,7 +93,7 @@ function renderLogin() {
   } else {
     btn.classList.remove('logged');
     btn.textContent = '登录';
-    btn.title = '扫码登录后可下载会员音质';
+    btn.title = '登录后可下载会员音质';
   }
 }
 
@@ -1231,8 +1231,8 @@ $('#loginBtn').onclick = () => {
   openLogin();
 };
 
-let qrTimer = null;
 let clickTimer = null;
+let loginEnv = null;   // {gui, browser, base}：决定默认走哪种登录方式
 
 /* ---------------- 一键登录：开浏览器 → CDP 取 MUSIC_U ---------------- */
 function renderOneClickPane() {
@@ -1240,7 +1240,7 @@ function renderOneClickPane() {
   pane.innerHTML = `
     <div class="qr-wrap">
       <p class="qr-tip">
-        点按钮会弹出一个浏览器窗口<br>
+        点按钮会在这台机器上弹出一个浏览器窗口<br>
         <span style="font-size:11.5px;opacity:.75">在里面登录网易云（手机号、App 扫码都行），登录成功后这里自动完成</span>
       </p>
       <button class="btn primary" id="oneClickBtn">打开浏览器登录</button>
@@ -1298,162 +1298,150 @@ function pollBrowser() {
     if (btn) { btn.disabled = false; btn.textContent = '重新打开浏览器登录'; }
   }, 1200);
 }
+
+/* ---------------- 本地浏览器登录：在你自己的电脑上登录，只把凭证取回来 ----------------
+   MUSIC_U 是 HttpOnly，网页里的脚本读不到（书签、油猴都拿不到），只能从开发者工具
+   里复制一次。所以这里把步骤压到最短：打开登录页 → F12 复制 → 粘回来，粘贴即登录。 */
+function renderLocalPane() {
+  const pane = $('#loginPane');
+  pane.innerHTML = `
+    <p style="margin:0 0 12px;padding:8px 10px;font-size:12.5px;line-height:1.7;
+              color:#a8a8b3;background:rgba(47,111,235,.08);
+              border-left:2px solid #3f6fbf;border-radius:0 6px 6px 0">
+      网易云的登录凭证 <b>MUSIC_U</b> 是 HttpOnly，网页脚本读不到，只能从开发者工具里复制一次<br>
+      <span style="opacity:.7">登录仍在你自己的浏览器里完成，工具只是收下这份凭证</span>
+    </p>
+    <ol class="cookie-steps">
+      <li>点「打开网易云登录」，在<b>新标签页</b>里登录（手机号 / App 扫码都行）</li>
+      <li>登录后按 <b>F12</b> → <b>Application / 应用</b> → 左侧 <b>Cookies</b>
+          → <b>https://music.163.com</b></li>
+      <li>找到 <b>MUSIC_U</b> 那一行，双击 <b>Value</b> 全选 → <b>Ctrl+C</b></li>
+      <li>回到这里粘到下面，会自动开始登录</li>
+    </ol>
+    <div style="margin:0 0 10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <a class="btn primary" href="https://music.163.com/#/login" target="_blank" rel="noopener"
+         style="display:inline-flex;align-items:center;text-decoration:none">打开网易云登录</a>
+      <button class="btn mini" id="pasteClip">从剪贴板粘贴</button>
+    </div>
+    <textarea class="cookie" id="cookieInput"
+      placeholder="粘 MUSIC_U 的值、整段 Cookie，或 Copy as cURL 的内容"></textarea>
+    <div style="display:flex;justify-content:flex-end;align-items:flex-start;gap:10px;margin-top:10px">
+      <span id="cookieMsg" style="flex:1;font-size:11.5px;line-height:1.6;color:#8d8d97;word-break:break-word"></span>
+      <button class="btn primary" id="cookieOk" style="flex:0 0 auto">导入登录</button>
+    </div>`;
+
+  const ta = $('#cookieInput');
+  const msg = $('#cookieMsg');
+  const btn = $('#cookieOk');
+  let done = false;
+
+  const say = (t, kind) => {
+    msg.textContent = t || '';
+    msg.style.color = kind === 'err' ? '#e06a6a' : kind === 'ok' ? '#4caf50' : '#8d8d97';
+  };
+
+  const submit = async (auto) => {
+    if (done || btn.disabled) return;
+    const v = ta.value.trim();
+    if (!v) { if (!auto) say('先粘贴 Cookie', 'err'); return; }
+    btn.disabled = true;
+    say(auto ? '识别中…' : '导入中…');
+    let d = null;
+    try {
+      const r = await fetch('/api/login/cookie', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cookie: v }),
+      });
+      d = await r.json();
+    } catch (e) {
+      btn.disabled = false;
+      say('请求失败：' + e.message, 'err');
+      return;
+    }
+    btn.disabled = false;
+    if (d && d.ok) {
+      done = true;
+      state.login = d.login;
+      renderLogin();
+      toast('登录成功' + (d.login.user ? '：' + d.login.user.nickname : ''));
+      closeModal();
+      return;
+    }
+    // 失败原因里带了「收到哪些 Cookie、MUSIC_U 多长」，照着能自查
+    say((d && d.error) || '导入失败', 'err');
+  };
+
+  btn.onclick = () => submit(false);
+  ta.onpaste = () => setTimeout(() => submit(true), 120);
+  ta.onkeydown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submit(false); };
+
+  const pb = $('#pasteClip');
+  if (pb) pb.onclick = async () => {
+    try {
+      const t = await navigator.clipboard.readText();
+      if (!t || !t.trim()) { say('剪贴板是空的', 'err'); return; }
+      ta.value = t.trim();
+      submit(true);
+    } catch (e) {
+      say('浏览器不给读剪贴板（http 访问时会禁用），请点输入框按 Ctrl+V', 'err');
+      ta.focus();
+    }
+  };
+}
+
+function stopLoginTimers() { clearTimeout(clickTimer); clickTimer = null; }
+
 async function openLogin() {
   const root = $('#modalRoot');
   root.hidden = false;
   root.innerHTML = `
-    <div class="modal" style="width:min(460px,100%)">
+    <div class="modal" style="width:min(520px,100%)">
       <div class="modal-head">
         <h3>登录网易云音乐</h3>
         <button class="close-x" data-close>×</button>
       </div>
       <div class="modal-body">
-        <div class="tabs">
-          <button class="tab active" data-kind="oneclick">一键登录</button>
-          <button class="tab" data-kind="netease">App 扫码</button>
-          <button class="tab" data-kind="cookie">粘贴 Cookie</button>
-        </div>
+        <div class="tabs" id="loginTabs"></div>
         <div id="loginPane"></div>
-        <p class="login-note">
-          网易对第三方程序的扫码登录做了风控（8821），扫码多半走不通。首选「一键登录」，其次「粘贴 Cookie」。
-        </p>
       </div>
     </div>`;
-  root.querySelectorAll('[data-close]').forEach((b) => b.onclick = () => { stopQr(); closeModal(); });
-  root.onclick = (e) => { if (e.target === root) { stopQr(); closeModal(); } };
-  root.querySelectorAll('.tab').forEach((t) => {
-    t.onclick = () => {
-      root.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
-      t.classList.add('active');
-      stopQr();
-      const k = t.dataset.kind;
-      if (k === 'cookie') renderCookiePane();
-      else if (k === 'oneclick') renderOneClickPane();
-      else startQr(k);
-    };
+  root.querySelectorAll('[data-close]').forEach((b) => {
+    b.onclick = () => { stopLoginTimers(); closeModal(); };
   });
-  renderOneClickPane();
-}
+  root.onclick = (e) => { if (e.target === root) { stopLoginTimers(); closeModal(); } };
 
-let qrKind = 'netease';
-async function startQr(kind) {
-  qrKind = kind;
-  const pane = $('#loginPane');
-  pane.innerHTML = '<div class="qr-wrap"><div class="qr-box" id="qrBox"><span style="color:#666;font-size:12px">加载中…</span></div><p class="qr-tip">正在获取二维码…</p></div>';
-  try {
-    const d = await api('/api/login/qr?kind=' + kind);
-    if (!d.img) {
-      pane.innerHTML = `
-      <div class="qr-wrap">
-        <p class="qr-tip" style="color:#e0a05a;font-weight:600">当前 Python 环境缺少 qrcode 模块，无法生成二维码</p>
-        <p class="qr-tip">在启动本工具的窗口里执行这条命令，然后重启即可：<br>
-          <code style="display:inline-block;margin-top:7px;padding:5px 10px;border-radius:6px;background:rgba(255,255,255,.09);font-size:12.5px;user-select:all">python -m pip install qrcode pillow</code>
-        </p>
-        <p class="qr-tip" style="font-size:11.5px;opacity:.8">不想装的话，直接切「粘贴 Cookie」也能登录。</p>
-        <button class="btn ghost" id="goCookieBtn" style="margin-top:8px">改用 Cookie 登录</button>
-      </div>`;
-      const b = $('#goCookieBtn');
-      if (b) b.onclick = () => {
-        stopQr();
-        const ct = document.querySelector('#modalRoot .tab[data-kind="cookie"]');
-        if (ct) ct.click();
-      };
-      return;
-    }
-    pane.innerHTML = `
-    <div class="qr-wrap">
-      <div class="qr-box" id="qrBox"><img src="${d.img}" alt="二维码"></div>
-      <p class="qr-tip">
-        打开 <b>网易云音乐 App</b> → 右上角「扫一扫」<br>
-        <span style="font-size:11.5px;opacity:.75">扫完要在手机上点「确认登录」；登录后可选 320K / 无损</span>
-      </p>
-      <p class="qr-tip" id="qrState" style="color:#8d8d97;font-size:11.5px">等待扫码…</p>
-    </div>`;
-    pollQr(d.key, kind);
-  } catch (e) {
-    pane.innerHTML = `<p class="qr-tip" style="color:#e06a6a">${esc(e.message)}</p>
-      <p class="qr-tip">可以改用「粘贴 Cookie」登录：浏览器登录 music.163.com 后，
-      按 F12 → Application → Cookies，复制 <b>MUSIC_U</b> 的值粘贴进去。</p>`;
+  try { loginEnv = await api('/api/env'); } catch (e) { loginEnv = null; }
+  if (root.hidden) return;
+
+  // 「一键登录」要同时满足：服务端有图形界面、找得到 Chromium、而且你就在这台机器上
+  // 操作（localhost 访问）。服务器 + 隧道 / 局域网访问时它必然失败，索性不摆出来。
+  const sameMachine = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(location.host);
+  const canOneClick = !!(loginEnv && loginEnv.gui && loginEnv.browser && sameMachine);
+  const tabs = $('#loginTabs');
+
+  if (!canOneClick) {
+    // 只有一种可用方式时，tab 栏纯属添乱
+    tabs.style.display = 'none';
+    renderLocalPane();
+    return;
   }
-}
 
-function stopQr() { clearTimeout(qrTimer); qrTimer = null; clearTimeout(clickTimer); clickTimer = null; }
-
-function pollQr(key, kind) {
-  stopQr();
-  qrTimer = setTimeout(async () => {
-    if ($('#modalRoot').hidden) return;
-    try {
-      const d = await api('/api/login/check?key=' + encodeURIComponent(key) + '&kind=' + kind);
-      if (d.code === 803) {
-        state.login = d.login || { logged: true };
-        renderLogin();
-        toast('登录成功' + (state.login.user ? '：' + state.login.user.nickname : ''));
-        closeModal();
-        return;
-      }
-      const st = $('#qrState');
-      if (st) {
-        if (d.code === 802) st.textContent = '已扫码，请在手机上确认…';
-        else if (d.code === 800) {
-          st.textContent = '二维码已过期';
-          const box = $('#qrBox');
-          if (box && !box.querySelector('.qr-expired')) {
-            const div = document.createElement('div');
-            div.className = 'qr-expired';
-            div.innerHTML = '二维码已过期<br><button class="btn mini" id="renewQr">点击刷新</button>';
-            box.appendChild(div);
-            div.querySelector('#renewQr').onclick = () => startQr(kind);
-          }
-          return;
-        } else st.textContent = '等待扫码…';
-      }
-      pollQr(key, kind);
-    } catch (e) {
-      qrTimer = setTimeout(() => pollQr(key, kind), 2500);
-    }
-  }, 1800);
-}
-
-function renderCookiePane() {
-  const pane = $('#loginPane');
-  pane.innerHTML = `
-    <ol class="cookie-steps">
-      <li>点下面按钮打开网易云网页版，用<b>手机号</b>或<b>App 扫码</b>登录（在你自己的浏览器里操作）</li>
-      <li>登录后按 <b>F12</b> → <b>Application / 应用</b> → 左侧 <b>Cookies</b> → <b>https://music.163.com</b></li>
-      <li>找到 <b>MUSIC_U</b> 一行，把它的值（或整行）粘到下面，点「导入登录」</li>
-    </ol>
-    <div style="margin:0 0 10px;display:flex;gap:8px;flex-wrap:wrap">
-      <a class="btn mini" href="https://music.163.com/#/login" target="_blank" rel="noopener"
-         style="display:inline-flex;align-items:center;text-decoration:none">打开网易云网页版登录</a>
-      <button class="btn mini" id="pasteClip">从剪贴板粘贴</button>
-    </div>
-    <textarea class="cookie" id="cookieInput" placeholder="MUSIC_U=xxxxx; __csrf=xxxxx（也可以只粘 MUSIC_U 的值）"></textarea>
-    <div style="display:flex;justify-content:flex-end;margin-top:14px">
-      <button class="btn primary" id="cookieOk">导入登录</button>
-    </div>`;
-  const pb = $('#pasteClip');
-  if (pb) pb.onclick = async () => {
-    try {
-      const t = await navigator.clipboard.readText();
-      if (!t || !t.trim()) { toast('剪贴板是空的'); return; }
-      $('#cookieInput').value = t.trim();
-      toast('已填入，点「导入登录」');
-    } catch (e) {
-      toast('浏览器不允许读剪贴板，请点输入框按 Ctrl+V', true);
-    }
+  tabs.innerHTML = `
+    <button class="tab" data-kind="oneclick">一键登录</button>
+    <button class="tab" data-kind="local">手动粘贴</button>`;
+  const show = (kind) => {
+    tabs.querySelectorAll('.tab').forEach((x) => {
+      x.classList.toggle('active', x.dataset.kind === kind);
+    });
+    stopLoginTimers();
+    if (kind === 'oneclick') renderOneClickPane();
+    else renderLocalPane();
   };
-  $('#cookieOk').onclick = async () => {
-    const v = $('#cookieInput').value.trim();
-    if (!v) { toast('先粘贴 Cookie'); return; }
-    try {
-      const d = await api('/api/login/cookie', { cookie: v });
-      state.login = d.login;
-      renderLogin();
-      toast('登录成功' + (d.login.user ? '：' + d.login.user.nickname : ''));
-      closeModal();
-    } catch (e) { toast(e.message, true); }
-  };
+  tabs.querySelectorAll('.tab').forEach((t) => {
+    t.onclick = () => show(t.dataset.kind);
+  });
+  show('oneclick');
 }
 
 /* ---------------- 顶栏按钮 ---------------- */
@@ -1891,7 +1879,7 @@ function renderProbe(d) {
 $('#probeBtn').onclick = openProbe;
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !$('#modalRoot').hidden) { stopQr(); closeModal(); }
+  if (e.key === 'Escape' && !$('#modalRoot').hidden) { stopLoginTimers(); closeModal(); }
 });
 
 /* ---------------- 启动 ---------------- */

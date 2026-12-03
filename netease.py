@@ -4,7 +4,7 @@
 包含：
   * weapi 加密（AES-128-CBC + RSA，无需第三方加密库）
   * 专辑详情 / 歌曲直链 / 歌词
-  * 二维码登录（网易云 App / 微信扫码）与会话 Cookie 持久化
+  * 会话 Cookie 持久化与登录态校验
 
 仅供个人备份自己有权收听的内容使用，请遵守网易云音乐用户协议与版权法规。
 """
@@ -15,18 +15,11 @@ import hashlib
 import json
 import os
 import random
+import re
 import string
 import time
 
 import requests
-
-try:  # 二维码渲染是可选能力，缺依赖时退化为「粘贴 Cookie 登录」
-    import qrcode as _qrcode
-
-    HAVE_QRCODE = True
-except Exception:  # pragma: no cover
-    _qrcode = None
-    HAVE_QRCODE = False
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -242,6 +235,50 @@ def _json_of(resp, what: str = "接口") -> dict:
     return {"data": data}
 
 
+# 网易云的 MUSIC_U 是 HttpOnly，网页里的 JS 读不到（书签、油猴都不行），
+# 只能人工从开发者工具取一次。于是粘进来的东西五花八门，这里统一还原成 Cookie 串。
+_RE_CURL_H = re.compile(r"""(?:-H|--header)\s+['"]\s*cookie:\s*([^'"]+?)\s*['"]""", re.I)
+_RE_CURL_B = re.compile(r"""(?:^|\s)(?:-b|--cookie)\s+['"]([^'"]+?)['"]""", re.I)
+_RE_COOKIE_HDR = re.compile(r"""^\s*cookie:\s*(.+?)\s*$""", re.I | re.M)
+# Cookie 名按 RFC 6265：可见 ASCII 里去掉分隔符那批
+_RE_COOKIE_NAME = re.compile(r"^[A-Za-z0-9_\-\.]{1,64}$")
+
+
+def _valid_cookie(k: str, v: str) -> bool:
+    """挡掉从网页里误粘进来的垃圾。
+
+    以前不做校验，把一段 javascript: 书签代码粘进来会被按 ; 和 = 拆成
+    "if(c.indexOf('MUSIC_U"、"javascript:(functi" 这类键名，requests 发请求时
+    直接 UnicodeEncodeError，而且会一直留在 cookie jar 里污染后续所有请求。
+    """
+    if not _RE_COOKIE_NAME.match(k or "") or not v:
+        return False
+    if len(v) > 4096:
+        return False
+    return all(32 <= ord(ch) < 127 for ch in v)
+
+
+def extract_cookie_text(text: str) -> str:
+    """把「从浏览器复制出来的任何东西」还原成 "k=v; k=v"。
+
+    支持：整段 Cookie、单行头、DevTools Application 里复制的纯值或整行（tab 分隔）、
+    Network 面板的 "cookie: ..." 请求头、右键 Copy as cURL 的整条命令。
+    """
+    t = (text or "").strip()
+    if not t:
+        return ""
+    m = _RE_CURL_H.search(t) or _RE_CURL_B.search(t) or _RE_COOKIE_HDR.search(t)
+    if m:
+        return m.group(1).strip()
+    if "\t" in t:
+        # DevTools 的 Cookies 表格：Name  Value  Domain  Path ...（复制整行会带制表符）
+        for line in t.splitlines():
+            cols = [c.strip() for c in line.split("\t")]
+            if len(cols) >= 2 and cols[0].upper() == "MUSIC_U" and cols[1]:
+                return "MUSIC_U=" + cols[1]
+    return t
+
+
 class NetEase:
     def __init__(self, cookie_file: str | None = None):
         self.cookie_file = cookie_file
@@ -265,7 +302,9 @@ class NetEase:
         except Exception:
             return
         for k, v in (data.get("cookies") or {}).items():
-            self.s.cookies.set(k, v, domain=".music.163.com")
+            # 老版本可能存进过垃圾键名，加载时先挡一道
+            if _valid_cookie(k, "" if v is None else str(v)):
+                self.s.cookies.set(k, v, domain=".music.163.com")
         self.user = data.get("user")
 
     def _save_cookie(self):
@@ -276,34 +315,65 @@ class NetEase:
         with open(self.cookie_file, "w", encoding="utf-8") as f:
             json.dump({"cookies": cookies, "user": self.user}, f, ensure_ascii=False, indent=2)
 
-    def save_cookies_from_header(self, raw: str) -> int:
+    def save_cookies_from_header(self, raw: str) -> tuple[bool, int, dict]:
         """从浏览器复制的 Cookie 字符串导入。
 
-        兼容三种粘贴方式：
+        兼容多种粘贴方式（见 extract_cookie_text）：
         - 整段 "MUSIC_U=xxx; __csrf=yyy"
         - 单行 "MUSIC_U=xxx"
-        - DevTools 里只复制的值（很长、不含 =）→ 当作 MUSIC_U
+        - DevTools 里只复制的值（很长、不含分隔符）→ 当作 MUSIC_U
+        - DevTools 的 "cookie: ..." 请求头 / "Copy as cURL" 的整条命令
+
+        返回 (是否成功, 写入数量, 解析出的 cookie 对)。
+
+        关键：先在临时会话里向网易验一遍，通过了才写进正式会话。
+        粘错一次就把现有登录态顶掉，是很糟的体验（之前就是这么掉线的）。
         """
-        raw = (raw or "").strip().strip('"')
+        raw = extract_cookie_text(raw)
         if not raw:
-            return 0
-        if "=" not in raw and len(raw) > 40:
-            self.s.cookies.set("MUSIC_U", raw, domain=".music.163.com")
-            self._save_cookie()
-            self.login_status()
-            return 1
-        n = 0
-        for part in raw.replace("\n", ";").split(";"):
-            if "=" not in part:
-                continue
-            k, v = part.split("=", 1)
-            k, v = k.strip(), v.strip().strip('"')
-            if k:
-                self.s.cookies.set(k, v, domain=".music.163.com")
-                n += 1
+            return False, 0, {}
+
+        pairs: dict[str, str] = {}
+        solo = (";" not in raw and " " not in raw and "=" not in raw and len(raw) >= 40)
+        if solo:
+            pairs["MUSIC_U"] = raw
+        else:
+            for part in raw.replace("\n", ";").split(";"):
+                if "=" not in part:
+                    continue
+                k, v = part.split("=", 1)
+                k, v = k.strip().strip('"'), v.strip().strip('"')
+                if _valid_cookie(k, v):
+                    pairs[k] = v
+        if not pairs.get("MUSIC_U"):
+            return False, 0, pairs
+
+        probe = NetEase(None)          # 不读磁盘，纯临时会话
+        for k, v in pairs.items():
+            probe.s.cookies.set(k, v, domain=".music.163.com")
+        try:
+            st = probe.login_status()
+        except Exception:
+            st = {"logged": False}
+        if not st.get("logged"):
+            return False, 0, pairs     # 一份都不写，旧登录态原样保留
+
+        self._prune_cookies()
+        for k, v in pairs.items():
+            self.s.cookies.set(k, v, domain=".music.163.com")
+        self.user = probe.user
         self._save_cookie()
-        self.login_status()
-        return n
+        return True, len(pairs), pairs
+
+    def _prune_cookies(self) -> int:
+        """清掉名字不合法的 cookie（旧版本误粘留下的垃圾，会导致请求编码失败）。"""
+        bad = [c for c in list(self.s.cookies) if not _RE_COOKIE_NAME.match(c.name or "")]
+        for c in bad:
+            try:
+                self.s.cookies.clear(c.domain, c.path, c.name)
+            except Exception:
+                pass
+        return len(bad)
 
     def logout(self):
         self.s.cookies.clear()
@@ -616,8 +686,9 @@ class NetEase:
     def login_status(self) -> dict:
         try:
             d = self._api_get("/api/w/nuser/account/get")
-        except Exception:
-            return {"logged": False}
+        except Exception as e:
+            # 网络问题不该被当成「Cookie 过期」，否则用户会去反复重取 Cookie
+            return {"logged": False, "error": f"查登录态失败：{type(e).__name__}"}
         profile = d.get("profile") or {}
         if profile.get("userId"):
             self.user = {
@@ -629,68 +700,9 @@ class NetEase:
             self._save_cookie()
             return {"logged": True, "user": self.user}
         self.user = None
-        return {"logged": False}
-
-    def qr_unikey(self, kind: str = "netease") -> dict:
-        """
-        生成扫码登录 key。
-        kind: wechat -> 微信扫码；netease -> 网易云 App 扫码
-        返回 key 后，二维码内容为 https://music.163.com/login?codekey=<key>
-        """
-        typ = 2 if kind == "wechat" else 1
-        try:
-            r = self.s.post(f"{BASE}/api/login/qrcode/unikey?type={typ}", timeout=15)
-            d = r.json()
-            if d.get("unikey"):
-                return {"key": d["unikey"], "code": 200}
-        except Exception:
-            pass
-        return {"code": 400, "msg": "获取二维码失败，请检查网络"}
-
-    def qr_check(self, key: str, kind: str = "netease") -> dict:
-        """返回 code: 800 过期 / 801 待扫 / 802 待确认 / 803 成功"""
-        typ = 2 if kind == "wechat" else 1
-        try:
-            r = self.s.post(
-                f"{BASE}/api/login/qrcode/client/login?type={typ}",
-                data={"key": key},
-                timeout=15,
-            )
-            d = r.json()
-        except Exception:
-            return {"code": 801}
         code = d.get("code")
-        if code not in (800, 801, 802, 803):
-            code = 801
-        out = {
-            "code": code,
-            "message": d.get("message", ""),
-            "nickname": d.get("nickname"),
-            "avatar": d.get("avatarUrl"),
-        }
-        if code == 803:
-            out["login"] = self.login_status()
-        return out
-
-
-def qr_data_url(text: str) -> str:
-    """把文本渲染成 PNG data URL（用于前端显示二维码）。
-
-    缺 qrcode / Pillow 时返回空串，由前端提示改用 Cookie 粘贴登录，
-    不让整台服务因为一个登录辅助包起不来。
-    """
-    if not HAVE_QRCODE:
-        return ""
-    import base64
-    import io
-
-    try:
-        img = _qrcode.make(text, box_size=8, border=2)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
-        return ""
+        return {"logged": False,
+                "error": f"网易判定为未登录（code={code}）" if code not in (None, 200) else "网易判定为未登录"}
 
 
 def parse_playlist_id(text: str) -> str | None:

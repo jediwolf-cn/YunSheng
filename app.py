@@ -7,7 +7,7 @@
   * 一键打开文件夹 / 打包 ZIP，方便拷走
 
 启动： python app.py
-依赖： requests；可选 mutagen（写标签）、qrcode（显示登录二维码）
+依赖： requests；可选 mutagen（写标签）
 """
 from __future__ import annotations
 
@@ -30,12 +30,10 @@ from urllib.parse import unquote, urlparse, quote
 
 from netease import (
     ApiError,
-    HAVE_QRCODE,
     NetEase,
     parse_album_id,
     parse_artist_id,
     parse_playlist_id,
-    qr_data_url,
 )
 
 try:
@@ -258,13 +256,28 @@ def get_login() -> dict:
     with API_LOCK:
         try:
             st = CLIENT.login_status()
-        except Exception:
-            st = {"logged": False}
+        except Exception as e:
+            st = {"logged": False, "error": _err_text(e)}
     if not st.get("logged"):
         # 可能是网络失败，沿用已保存的用户信息
         if CLIENT.user:
             return {"logged": True, "user": CLIENT.user, "cached": True}
     return st
+
+
+def cookie_facts(pairs: dict) -> str:
+    """导入失败时给一句能自查的信息：收到了哪些键、MUSIC_U 多长。"""
+    if not pairs:
+        return "一个 Cookie 都没解析出来"
+    mu = len(pairs.get("MUSIC_U") or "")
+    names = ", ".join(sorted(pairs))
+    if not mu:
+        tip = "（没收到 MUSIC_U）"
+    elif mu < 200:
+        tip = f"（MUSIC_U 只有 {mu} 字符，正常在 600~900，估计没复制全）"
+    else:
+        tip = ""
+    return f"收到 {len(pairs)} 个 Cookie：{names}，MUSIC_U {mu} 字符{tip}"
 
 
 def artist_of(song: dict, album: dict | None = None) -> str:
@@ -1305,8 +1318,35 @@ BROWSER_LOCK = threading.Lock()
 BROWSER_JOB: dict = {"state": "idle", "msg": "", "login": None}
 
 
+def _is_exe(p: str) -> bool:
+    try:
+        return bool(p) and os.path.isfile(p) and os.access(p, os.X_OK)
+    except OSError:
+        return False
+
+
+# Chromium 内核才支持 CDP 调试端口；Firefox 不行，所以只认这一族。
+_CHROMIUM_NAMES = (
+    "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-dev",
+    "chromium", "chromium-browser", "chromium-freeworld", "chrome",
+    "microsoft-edge", "microsoft-edge-stable", "microsoft-edge-dev",
+    "brave-browser", "brave", "vivaldi-stable", "vivaldi", "opera", "yandex-browser",
+)
+
+
 def find_browser() -> str | None:
-    """按常见安装位置 / PATH 找 Edge、Chrome 或其它 Chromium 内核浏览器。"""
+    """找可用的 Chromium 内核浏览器（Chrome / Edge / Chromium / Brave / Vivaldi…）。
+
+    查找顺序：环境变量 YS_BROWSER → 各平台常见安装路径 → PATH → snap/flatpak 导出目录。
+    """
+    # 0) 用户显式指定，优先级最高（装在奇怪位置时用这个，比改代码省事）
+    env = (os.environ.get("YS_BROWSER") or "").strip().strip('"')
+    if env:
+        cand = os.path.expanduser(env)
+        if _is_exe(cand):
+            return cand
+        print(f"[提示] YS_BROWSER={cand} 不是可执行文件，已忽略")
+
     cands: list[str] = []
     if os.name == "nt":
         for raw in (
@@ -1321,28 +1361,56 @@ def find_browser() -> str | None:
             if p and "%" not in p:
                 cands.append(p)
     elif sys.platform == "darwin":
-        for app in ("Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser"):
+        for app in ("Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser",
+                    "Vivaldi", "Opera"):
             cands.append(f"/Applications/{app}.app/Contents/MacOS/{app}")
-        cands.append(os.path.expanduser(
-            "~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+            cands.append(os.path.expanduser(
+                f"~/Applications/{app}.app/Contents/MacOS/{app}"))
     else:
-        # Linux：优先 PATH，再兜底几个发行版常见位置
-        for name in (
-            "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
-            "microsoft-edge", "microsoft-edge-stable", "brave-browser", "vivaldi-stable",
-        ):
+        # 1) PATH
+        for name in _CHROMIUM_NAMES:
             hit = shutil.which(name)
             if hit:
                 cands.append(hit)
+        # 2) 发行版/厂商固定位置
         cands += [
-            "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
-            "/snap/bin/chromium", "/opt/google/chrome/chrome",
-            "/var/lib/flatpak/exports/bin/com.google.Chrome",
+            "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium", "/usr/bin/chromium-browser",
+            "/usr/lib/chromium/chromium", "/usr/lib/chromium-browser/chromium-browser",
+            "/opt/google/chrome/chrome",
+            "/opt/microsoft/msedge/msedge",
+            "/opt/brave.com/brave/brave",
+            "/snap/bin/chromium", "/snap/bin/google-chrome",
         ]
+        # 3) snap / flatpak 的导出目录（Ubuntu 24+、Fedora Silverblue 上很常见）
+        for d in ("/snap/bin",
+                  "/var/lib/flatpak/exports/bin",
+                  os.path.expanduser("~/.local/share/flatpak/exports/bin")):
+            if not os.path.isdir(d):
+                continue
+            try:
+                for fn in sorted(os.listdir(d)):
+                    low = fn.lower()
+                    if any(k in low for k in ("chrome", "chromium", "edge", "brave",
+                                              "vivaldi", "opera")):
+                        cands.append(os.path.join(d, fn))
+            except OSError:
+                pass
+
     for p in cands:
-        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+        if _is_exe(p):
             return p
     return None
+
+
+def browser_hint() -> str:
+    """找不到浏览器时给一条能照做的提示。"""
+    if os.name == "nt":
+        return "装 Chrome 或 Edge，或设置环境变量 YS_BROWSER 指向浏览器 exe"
+    if sys.platform == "darwin":
+        return "装 Chrome / Edge，或 brew install --cask chromium"
+    return ("Linux 可执行 sudo apt install chromium（Fedora: sudo dnf install chromium）；"
+            "装在非标准位置时用 YS_BROWSER=/path/to/chrome ./start.sh 指定")
 
 
 def has_display() -> bool:
@@ -1350,6 +1418,32 @@ def has_display() -> bool:
     if os.name == "nt" or sys.platform == "darwin":
         return True
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+# ---------------------------------------------------------------- 关于「自动登录」
+# 网易云的 MUSIC_U 是 HttpOnly：网页里的 JS 读不到，所以「书签 / 油猴自动抓 Cookie」
+# 这条路是走不通的（document.cookie 里压根没有 MUSIC_U，实测过）。
+# 服务端也够不着用户本机的浏览器：CDP 调试端口只监听 127.0.0.1，跨机器连不上，
+# 更不该为了登录把调试端口暴露到网络上。
+# 所以两条路：① 同一台机器且有图形界面 → 一键开浏览器，CDP 读 Cookie；
+#            ② 远程服务器 → 在你自己浏览器登录一次，把 MUSIC_U 粘过来（见前端引导）。
+# 反代 music.163.com 也不行：登录流程依赖大量绝对 URL 与 WebSocket，改写易碎。
+_BROWSER_CACHE: dict = {}
+
+
+def env_info() -> dict:
+    """前端据此决定要不要摆出「一键登录」。"""
+    if "browser" not in _BROWSER_CACHE:
+        try:
+            _BROWSER_CACHE["browser"] = find_browser()
+        except Exception:
+            _BROWSER_CACHE["browser"] = None
+    b = _BROWSER_CACHE["browser"]
+    return {
+        "ok": True,
+        "gui": has_display(),
+        "browser": os.path.basename(b) if b else None,
+    }
 
 
 def free_port(start: int = 9400) -> int:
@@ -1429,13 +1523,12 @@ def _browser_worker(port: int, proc):
                         raw += f"; __csrf={jar['__csrf']}"
                     try:
                         with API_LOCK:
-                            CLIENT.save_cookies_from_header(raw)
-                            st = CLIENT.login_status()
+                            # 内部会先拿临时会话向网易验一遍，通过了才写正式会话
+                            ok, _n, _p = CLIENT.save_cookies_from_header(raw)
+                            st = {"logged": True, "user": CLIENT.user} if ok else {"logged": False}
                     except Exception as e:
                         _set_browser("fail", f"{type(e).__name__}: {e}")
                         return
-                    if not st.get("logged") and CLIENT.user:
-                        st = {"logged": True, "user": CLIENT.user, "cached": True}
                     if st.get("logged"):
                         _set_browser("ok", "登录成功", st)
                     else:
@@ -1459,6 +1552,22 @@ def _browser_worker(port: int, proc):
 
 
 # ------------------------------------------------------------------ HTTP 服务
+# 只接受 POST / 只接受 GET 的接口清单：方法用错时给「怎么调才对」的提示，
+# 而不是甩一句「未知接口」——在地址栏里敲 /api/login/browser 就是这种情况。
+POST_ONLY = {
+    "/api/album/preview", "/api/album/download", "/api/artist/preview",
+    "/api/artist/download", "/api/playlist/preview", "/api/playlist/download",
+    "/api/job/cancel", "/api/login/cookie", "/api/login/browser", "/api/logout",
+    "/api/album/reveal", "/api/playlists/create", "/api/playlists/rename",
+    "/api/playlists/delete", "/api/playlists/add", "/api/playlists/remove",
+    "/api/pick-dir", "/api/settings", "/api/shutdown",
+}
+GET_ONLY = {
+    "/api/state", "/api/library", "/api/jobs", "/api/playlists",
+    "/api/playlists/m3u", "/api/quality/probe", "/api/lyric", "/api/album/zip",
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "NeteaseAlbumTool/1.0"
     protocol_version = "HTTP/1.1"
@@ -1570,26 +1679,6 @@ class Handler(BaseHTTPRequestHandler):
             with JOBS_LOCK:
                 jobs = sorted(JOBS.values(), key=lambda j: j.created, reverse=True)
                 return self._json({"ok": True, "jobs": [j.snapshot() for j in jobs[:12]]})
-        if path == "/api/login/qr":
-            kind = qs.get("kind", "netease")
-            r = CLIENT.qr_unikey(kind)
-            if r.get("code") != 200:
-                return self._err(r.get("msg") or "无法获取二维码")
-            url = f"https://music.163.com/login?codekey={r['key']}"
-            img = qr_data_url(url)
-            return self._json(
-                {"ok": True, "key": r["key"], "url": url, "img": img, "qrReady": bool(img)}
-            )
-        if path == "/api/login/check":
-            key = qs.get("key", "")
-            kind = qs.get("kind", "netease")
-            if not key:
-                return self._err("缺少 key")
-            r = CLIENT.qr_check(key, kind)
-            if r.get("code") == 803:
-                st = get_login()
-                return self._json({"ok": True, "code": 803, "login": st})
-            return self._json({"ok": True, "code": r["code"]})
         if path == "/api/playlists":
             idx = track_index()
             with PLAYLISTS_LOCK:
@@ -1638,8 +1727,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._zip(qs.get("dir", ""))
         if path == "/api/login/browser/status":
             return self._browser_status()
+        if path == "/api/env":
+            return self._json(env_info())
         if path == "/api/album/reveal":
             return self._err("请用 POST")
+        if path in POST_ONLY:
+            return self._err(f"{path} 只接受 POST 请求：别在地址栏直接打开，"
+                             f"回到页面点对应按钮即可", 405)
         return self._err(f"未知接口 {self.command} {path}", 404)
 
     def _route_post(self):
@@ -1668,20 +1762,42 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/album/download":
             return self._download_start(body)
         if path == "/api/login/cookie":
-            n = CLIENT.save_cookies_from_header(str(body.get("cookie") or ""))
+            raw = str(body.get("cookie") or "")
+            low = raw.lower()
+            # 最常见的误操作：把书签/脚本代码当成 Cookie 粘进来。它里面确实有
+            # "MUSIC_U" 这几个字，乱猜会得到「无效」，直接点明才省事。
+            if low.lstrip().startswith("javascript:") or "document.cookie" in low:
+                return self._json({
+                    "ok": False,
+                    "error": "这粘的是脚本代码，不是 Cookie。要的是 F12 → Application → "
+                             "Cookies → https://music.163.com 里 MUSIC_U 那一行的 Value",
+                })
+            ok, n, pairs = CLIENT.save_cookies_from_header(raw)
+            if not pairs.get("MUSIC_U"):
+                return self._json({
+                    "ok": False,
+                    "error": "这段内容里没找到 MUSIC_U。请确认复制的是 MUSIC_U 的 Value"
+                             "（一长串字母数字，通常 600~900 字符），不是名字或别的 Cookie",
+                })
+            if not ok:
+                return self._json({
+                    "ok": False,
+                    "error": "网易判定这份 Cookie 未登录（已过期或没复制全），"
+                             "原有登录态未改动；" + cookie_facts(pairs),
+                })
             st = get_login()
-            if not st.get("logged"):
-                return self._json({"ok": False, "error": "Cookie 无效或已过期", "login": st})
             return self._json({"ok": True, "count": n, "login": st})
         if path == "/api/login/browser":
             with BROWSER_LOCK:
                 if BROWSER_JOB.get("state") == "running":
                     return self._json({"ok": True, "state": "running"})
             if not has_display():
-                return self._err("当前环境没有图形界面，请改用「粘贴 Cookie」登录")
+                return self._err("这台机器没有图形界面（服务器 / 容器），开不了浏览器窗口。"
+                                 "请切到「本地浏览器」登录：在你自己电脑上登录，登录态回传过来")
             exe = find_browser()
             if not exe:
-                return self._err("没找到 Chrome / Edge / Chromium，请改用「粘贴 Cookie」")
+                return self._err("没找到 Chromium 内核浏览器（Chrome / Edge / Chromium / Brave）。"
+                                 + browser_hint() + "。也可以切到「本地浏览器」登录")
             try:
                 import websocket  # noqa: F401
             except Exception:
@@ -1844,7 +1960,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
             threading.Timer(0.4, lambda: os._exit(0)).start()
             return
-        return self._err("not found", 404)
+        if path in GET_ONLY:
+            return self._err(f"{path} 只接受 GET 请求，直接在浏览器打开即可", 405)
+        return self._err(f"未知接口 {self.command} {path}", 404)
 
     # ---------- 具体处理 ----------
     def _artist_preview(self, body):
@@ -2236,20 +2354,41 @@ class QuietServer(ThreadingHTTPServer):
             self.close_connection = True
 
 
+def lan_ip() -> str:
+    """取本机的局域网地址（不发包，只是让内核选出口网卡）。"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return ""
+
+
 def main():
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    port = pick_port()
-    srv = QuietServer(("127.0.0.1", port), Handler)
+    # 默认只监听本机：这个工具能读你的音乐库、能看到登录态，不该默认暴露到网上。
+    # 服务器 / 容器里想从别的机器直接访问，用 YS_HOST=0.0.0.0 显式打开。
+    host = (os.environ.get("YS_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    bind = "0.0.0.0" if host in ("0.0.0.0", "*", "all") else host
+    try:
+        port = int(os.environ.get("YS_PORT") or 0) or pick_port()
+    except ValueError:
+        port = pick_port()
+    srv = QuietServer((bind, port), Handler)
     url = f"http://127.0.0.1:{port}/"
     print("=" * 56)
     print("  云笙 YunSheng 已启动")
     print(f"  地址: {url}")
+    if bind == "0.0.0.0":
+        ip = lan_ip()
+        print(f"  监听: 0.0.0.0:{port}" + (f"  →  http://{ip}:{port}/" if ip else ""))
+        print("  提示: 已对其他机器开放，仅在可信网络里这么用")
     print(f"  音乐库: {lib_dir()}")
     print(f"  标签写入: {'开启' if HAVE_MUTAGEN else '未安装 mutagen，跳过'}")
-    print(f"  扫码登录: {'可用' if HAVE_QRCODE else '缺少 qrcode，仅支持粘贴 Cookie'}")
+    print("  登录方式: 本地浏览器回传（推荐） / 粘贴 Cookie")
     print("  关闭窗口或按 Ctrl+C 退出")
     print("=" * 56)
     if os.environ.get("NCM_NO_BROWSER") == "1":

@@ -43,7 +43,7 @@ NCM_NO_BROWSER=1 python app.py   # 不自动打开浏览器（服务器 / 纯 SS
 
    | 系统 | 命令 | 说明 |
    | --- | --- | --- |
-   | Windows | 双击 `start.bat` | 检查并安装 `requests`、`mutagen`、`qrcode`、`pillow`、`websocket-client`、`pypinyin` |
+   | Windows | 双击 `start.bat` | 检查并安装 `requests`、`mutagen`、`websocket-client`、`pypinyin` |
    | Linux / macOS | `./start.sh` | 同上；系统 pip 被锁（PEP 668）时自动建 `.venv` 装到里面 |
 
    默认源失败都会自动改用清华镜像，然后启动服务并打开浏览器。
@@ -61,7 +61,8 @@ chmod +x start.sh      # 首次：给执行权限（用 bash start.sh 也可跳�
 - **依赖装在哪儿**：优先用系统 `python3`；若 `pip install` 被 `externally-managed-environment` 拦下，会自动在项目下建 `.venv/` 并改用它。想强制走 venv，先 `python3 -m venv .venv` 再运行即可。
 - **缺 `python3-venv`**（Debian/Ubuntu）：`sudo apt install python3-venv`。
 - **「浏览…」选不了目录**：需要系统带 tkinter，`sudo apt install python3-tk`；装不了也没关系，直接把路径粘到输入框。
-- **纯 SSH / 容器没有图形界面**：一键登录和目录选择会不可用，程序会提示改用「粘贴 Cookie」，自己用浏览器访问终端打印的地址即可；建议加 `NCM_NO_BROWSER=1` 免得它尝试拉起浏览器。
+- **纯 SSH / 容器没有图形界面**：一键登录和目录选择会不可用，登录改用「手动粘贴」（在你自己的浏览器里登录一次，把 `MUSIC_U` 粘过来）；建议加 `NCM_NO_BROWSER=1` 免得它尝试拉起浏览器。
+- **想从别的机器直接访问**（不走 SSH 隧道）：`YS_HOST=0.0.0.0 YS_PORT=8971 ./start.sh`，终端会打印局域网地址。默认只监听 `127.0.0.1`——这工具能读你的音乐库和登录态，不该默认对外。
 - **Linux 下文件名按字节截断**：中文 3 字节/字，ext4 单级名上限 255 字节，超长曲名会自动缩短，不会出现 `File name too long`。
 - **macOS**：`start.sh` 同样可用，Chrome / Edge 会从 `/Applications` 里找。
 
@@ -75,7 +76,7 @@ chmod +x start.sh      # 首次：给执行权限（用 bash start.sh 也可跳�
 | 搜索筛选 | 按专辑名 / 歌手 / 曲目名实时过滤；歌手筛选是整页多选，按首字母分组 |
 | 自动整理 | `library/歌手/专辑/` 下生成音频、`.lrc`、`cover.jpg`、`playlist.m3u8`、`album.json` |
 | 写入标签 | ID3/Vorbis 写入标题、艺术家、专辑、音轨号、封面、内嵌歌词（需 mutagen） |
-| 三种登录 | 真实浏览器一键登录（推荐）／ App 扫码 ／ 粘贴 Cookie |
+| 两种登录 | 本机一键登录（CDP 读 Cookie）／ 远程手动粘贴 |
 | 本地播放 | 专辑网格 → 曲目列表 → 播放条，支持拖动、音量、三种循环模式、滚动歌词 |
 | 本地歌单 | 把多张专辑攒成歌单，可播放、改名、移除，导出 `.m3u8` |
 | 增量下载 | 已下载的曲目自动跳过，可只补缺失；网络抖动会自动重试 |
@@ -171,23 +172,48 @@ VIP 专享曲目若账号没有对应权限，接口本来就不返回完整地�
 
 ## 登录
 
-点右上角「登录」，三种方式，**推荐第一种**。
+点右上角「登录」。工具会自动判断该给哪种方式：
 
-### 一键登录
+- **工具就跑在你这台电脑上**（有图形界面 + Chromium）→ 给两个选项，默认「一键登录」；
+- **跑在远程服务器 / 容器里**（没有图形界面）→ 只给「手动粘贴」，步骤同下。
+
+### 一键登录（仅本机可用）
 
 点「打开浏览器登录」→ 弹出一个真实浏览器窗口 → 在里面用手机号或 App 扫码登录网易云 → 登录成功后弹窗自动完成。
 
-原理：该窗口带调试端口启动，登录后程序通过 CDP 的 `Storage.getCookies` 读回 `MUSIC_U`（HttpOnly，页面的 `document.cookie` 读不到）并自动导入。窗口使用独立配置目录 `data/browser-profile`，不会影响你日常浏览器的登录态。
+需要机器上装有 **Chromium 内核**浏览器（Chrome / Edge / Chromium / Brave / Vivaldi，Firefox 不行，它没有可用的 CDP 调试端口）。工具会从 PATH、常见安装路径、snap 与 Flatpak 导出目录里自动找；装在别处时用环境变量指定：
 
-### App 扫码
+```bash
+YS_BROWSER=/opt/my-chrome/chrome ./start.sh
+```
 
-用网易云音乐 App 的「扫一扫」扫描页面上的二维码（不是微信，微信扫这个链接不会走授权）。网易对**第三方程序**的扫码登录有账号级风控，手机确认后可能返回 `8821 请切换其他登录方式`——此时改用一键登录即可。
+原理：该窗口带调试端口启动，登录后程序通过 CDP 的 `Storage.getCookies` 读回 `MUSIC_U` 并自动导入。窗口使用独立配置目录 `data/browser-profile`，不会影响你日常浏览器的登录态。
 
-### 粘贴 Cookie
+> 为什么要开真浏览器：网易对第三方程序自行发起的扫码登录有账号级风控（`8821`），在真实浏览器里登录才是合法链路，工具只负责把登录态读回来。
 
-浏览器登录 `music.163.com` → `F12` → `Application` → `Cookies` → `https://music.163.com` → 复制 `MUSIC_U` 的值。
+### 手动粘贴（服务器场景）
 
-支持粘整段 Cookie、单行 `MUSIC_U=xxx`，或只粘那一长串值；点「从剪贴板粘贴」可一键填入。
+在**你自己的电脑**上登录 `music.163.com`，然后：
+
+1. 按 `F12` → **Application / 应用** → 左侧 **Cookies** → `https://music.163.com`；
+2. 找到 **`MUSIC_U`** 那一行，双击 **Value** 全选 → `Ctrl+C`；
+3. 粘到工具弹窗的输入框里 —— **粘完自动登录**，不用点按钮（也可点「导入登录」）。
+
+输入框认这些格式，随便哪种都行：
+
+| 粘什么 | 例子 |
+| --- | --- |
+| 只要值 | `00A4412CAA2E…`（一长串字母数字，600~900 字符） |
+| 一整行 | `MUSIC_U=00A4412C…; __csrf=xxx` |
+| 请求头 | `cookie: MUSIC_U=00A4412C…` |
+| cURL | 右键请求 → Copy → Copy as cURL，整条命令直接粘进来 |
+
+**为什么不能全自动**：`MUSIC_U` 是 HttpOnly，网页里的 JS 读不到，所以书签、油猴脚本这类"一键抓 Cookie"的路子都不成立；服务端也没法隔着网络驱动你本机的浏览器（CDP 端口只监听 `127.0.0.1`）。能自动的只有"同一台机器"那种情况，也就是上面的一键登录。
+
+两个安全细节：
+
+- 导入前会先拿临时会话向网易验一次，**验证通过才写入**——粘错东西不会把你原来的登录态顶掉；
+- 用户名不合法的键（比如把一段脚本误粘进来）会被直接丢弃，不会污染 Cookie 容器。
 
 登录状态保存在 `data/cookies.json`，下次启动免登录；点右上角昵称可退出。
 
@@ -265,7 +291,7 @@ python3 -m venv .venv
 ```
 
 **服务器上「打开文件夹」没反应、一键登录也用不了？**
-纯 SSH / 容器没有图形界面，`xdg-open` 和浏览器都起不来。把终端打印的地址用本机浏览器打开即可；登录改用「粘贴 Cookie」，或在有桌面的机器上完成登录后把 `data/cookies.json` 拷过来。
+纯 SSH / 容器没有图形界面，`xdg-open` 和浏览器都起不来。把终端打印的地址用本机浏览器打开即可；登录用「手动粘贴」（在你电脑上登录后复制 `MUSIC_U`），或在有桌面的机器上完成登录后把 `data/cookies.json` 拷过来。
 
 **从 Windows 把整个目录搬到 Linux，音乐库路径失效？**
 `data/settings.json` 里的 `D:\...` 在 Linux 上不可用，程序会打印一行提示并回落到项目下的 `library/`。在「设置」里重新选一次目录就行，音频文件本身不受影响。
@@ -288,14 +314,14 @@ python3 -m venv .venv
 **端口被占用？**
 默认从 8971 起自动往后找空闲端口，终端打印的地址就是实际地址。
 
-**启动报 `ModuleNotFoundError: No module named 'qrcode'` / `mutagen`？**
+**启动报 `ModuleNotFoundError`？**
 当前 `python` 指向的环境没装全，双击 `start.bat` 即可（只装缺的那几个）。手工安装：
 
 ```bash
-python -m pip install requests mutagen qrcode pillow websocket-client pypinyin
+python -m pip install requests mutagen websocket-client pypinyin
 ```
 
-机器上有多套 Python 时，`where python` 的第一个就是脚本会用的那个。缺 `qrcode` 仍可运行，只是登录时需改用「粘贴 Cookie」；缺 `websocket-client` 则无法使用一键登录；缺 `pypinyin` 歌手分组会退化成 GB2312 近似（少数字归到 `#`）。
+机器上有多套 Python 时，`where python` 的第一个就是脚本会用的那个。缺 `websocket-client` 无法使用一键登录（可改用「手动粘贴」）；缺 `pypinyin` 歌手分组会退化成 GB2312 近似（少数字归到 `#`）。
 
 ## 技术说明
 

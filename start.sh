@@ -74,7 +74,7 @@ OPT=""
 # A fresh venv does NOT see packages installed in the system python, so after
 # switching to .venv we must install the full required list -- not just REQ,
 # which only lists what the *current* interpreter was missing.
-ALL_REQ="requests mutagen qrcode pillow websocket-client"
+ALL_REQ="requests mutagen websocket-client"
 need() { # $1 = import name, $2 = pip name, $3 = "opt" for optional
   "$PY" -c "import $1" >/dev/null 2>&1 && return 0
   if [ "${3:-}" = "opt" ]; then
@@ -85,15 +85,13 @@ need() { # $1 = import name, $2 = pip name, $3 = "opt" for optional
 }
 need requests requests
 need mutagen mutagen
-need qrcode qrcode
-need PIL pillow
 need websocket websocket-client
 need pypinyin pypinyin opt
 
 # Still missing after an install attempt?
 missing_required() { # $1 = python executable
   _left=""
-  for m in requests mutagen qrcode PIL websocket; do
+  for m in requests mutagen websocket; do
     "$1" -c "import $m" >/dev/null 2>&1 || _left="$_left $m"
   done
   printf '%s' "$_left"

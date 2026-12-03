@@ -279,21 +279,11 @@ input[type=range]::-webkit-slider-thumb:hover{transform:scale(1.25);background:v
 .close-x:hover{background:rgba(255,255,255,.08);color:#fff}
 
 .qr-wrap{display:flex;flex-direction:column;align-items:center;gap:14px}
-.qr-box{
-  width:210px;height:210px;border-radius:14px;background:#fff;padding:9px;
-  display:grid;place-items:center;position:relative;
-}
-.qr-box img{width:100%;height:100%;display:block}
 .qr-tip{font-size:12.5px;color:var(--muted);text-align:center;line-height:1.7}
 .qr-tip b{color:var(--text)}
 .tabs{display:flex;gap:6px;background:var(--bg-3);padding:4px;border-radius:11px;margin-bottom:18px}
 .tab{flex:1;height:32px;border-radius:8px;border:none;background:transparent;color:#9a9aa4;cursor:pointer;font-size:12.5px}
 .tab.active{background:#2a2a33;color:#fff;font-weight:600}
-.qr-expired{
-  position:absolute;inset:0;border-radius:14px;background:rgba(0,0,0,.78);color:#fff;
-  display:grid;place-items:center;text-align:center;font-size:12.5px;padding:18px;line-height:1.8;
-}
-.qr-expired button{margin-top:8px}
 textarea.cookie{
   width:100%;height:96px;border-radius:11px;border:1px solid var(--line);background:var(--bg-3);
   color:var(--text);padding:11px 13px;font-size:12px;font-family:ui-monospace,Consolas,monospace;
